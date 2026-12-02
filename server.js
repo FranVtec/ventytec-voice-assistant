@@ -4,6 +4,7 @@ import WebSocket from "ws";
 
 const app = Fastify({ logger: true });
 await app.register(websocket);
+app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (request, body, done) => done(null, body));
 
 const PORT = Number(process.env.PORT || 10000);
 const API_KEY = process.env.OPENAI_API_KEY;
