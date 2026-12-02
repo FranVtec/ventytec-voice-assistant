@@ -64,7 +64,7 @@ app.get("/media-stream", { websocket: true }, (connection) => {
   const pendingAudio = [];
 
   const ai = new WebSocket(
-    wss://api.openai.com/v1/realtime?model=${encodeURIComponent(MODEL)},
+    `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(MODEL)}`,
     {
       headers: {
         Authorization: Bearer ${API_KEY}
