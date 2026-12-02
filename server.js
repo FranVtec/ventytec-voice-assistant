@@ -185,7 +185,7 @@ app.get("/media-stream", { websocket: true }, (connection) => {
     app.log.error(error, "Error de conexión con OpenAI");
   });
 
-  ai.on("close", () => {
+  ai.on("close", (code, reason) => {app.log.warm({code, reason: reason.toString()}, "OpenAI WebSocket cerrado");
     if (connection.readyState === WebSocket.OPEN) {
       connection.close();
     }
