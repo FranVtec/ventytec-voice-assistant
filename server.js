@@ -35,7 +35,7 @@ un comercial podrá contactar con el cliente.
 
 app.get("/", async () => ({
   status: "ok",
-  service: "Ventytec Voice Assistant"
+  service: "Ventytec Voice assistant"
 }));
 
 app.all("/incoming-call", async (request, reply) => {
