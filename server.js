@@ -67,7 +67,7 @@ app.get("/media-stream", { websocket: true }, (connection) => {
     `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(MODEL)}`,
     {
       headers: {
-        Authorization: Bearer ${API_KEY}
+        Authorization: `Bearer ${API_KEY}`
       }
     }
   );
