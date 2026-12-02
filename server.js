@@ -1,0 +1,197 @@
+import Fastify from "fastify";
+import websocket from "@fastify/websocket";
+import WebSocket from "ws";
+
+const app = Fastify({ logger: true });
+await app.register(websocket);
+
+const PORT = Number(process.env.PORT || 10000);
+const API_KEY = process.env.OPENAI_API_KEY;
+const MODEL = process.env.OPENAI_REALTIME_MODEL || "gpt-realtime";
+
+const INSTRUCTIONS = `
+Eres el asistente telefónico de Ventytec Soluciones,
+empresa especializada en maquinaria para carpintería
+de aluminio y PVC.
+
+Hablas español de España, con un tono profesional,
+amable y natural.
+
+Saluda brevemente e identifica la necesidad del cliente.
+Puedes informar sobre maquinaria, presupuestos,
+repuestos y servicio técnico.
+
+Si el cliente solicita un presupuesto, pregunta por
+su nombre, empresa, teléfono, correo electrónico
+y máquina que necesita.
+
+No inventes precios, disponibilidad ni características.
+No afirmes haber registrado información en Zoho CRM
+o Google Calendar si no tienes una integración activa.
+
+Si no puedes resolver una consulta, indica que
+un comercial podrá contactar con el cliente.
+`;
+
+app.get("/", async () => ({
+  status: "ok",
+  service: "Ventytec Voice Assistant"
+}));
+
+app.all("/incoming-call", async (request, reply) => {
+  const host = request.headers["x-forwarded-host"]
+    || request.headers.host;
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect>
+    <Stream url="wss://${host}/media-stream" />
+  </Connect>
+</Response>`;
+
+  return reply.type("text/xml").send(xml);
+});
+
+app.get("/media-stream", { websocket: true }, (connection) => {
+  if (!API_KEY) {
+    app.log.error("OPENAI_API_KEY no configurada");
+    connection.close();
+    return;
+  }
+
+  let streamSid = null;
+  let openaiReady = false;
+  const pendingAudio = [];
+
+  const ai = new WebSocket(
+    wss://api.openai.com/v1/realtime?model=${encodeURIComponent(MODEL)},
+    {
+      headers: {
+        Authorization: Bearer ${API_KEY}
+      }
+    }
+  );
+
+  const sendAudio = (payload) => {
+    const event = JSON.stringify({
+      type: "input_audio_buffer.append",
+      audio: payload
+    });
+
+    if (openaiReady && ai.readyState === WebSocket.OPEN) {
+      ai.send(event);
+    } else if (pendingAudio.length < 200) {
+      pendingAudio.push(event);
+    }
+  };
+
+  ai.on("open", () => {
+    ai.send(JSON.stringify({
+      type: "session.update",
+      session: {
+        type: "realtime",
+        instructions: INSTRUCTIONS,
+        audio: {
+          input: {
+            format: { type: "audio/pcmu" },
+            turn_detection: {
+              type: "server_vad",
+              create_response: true,
+              interrupt_response: true
+            }
+          },
+          output: {
+            format: { type: "audio/pcmu" },
+            voice: "marin"
+          }
+        }
+      }
+    }));
+  });
+
+  ai.on("message", (raw) => {
+    try {
+      const event = JSON.parse(raw.toString());
+
+      if (event.type === "session.updated") {
+        openaiReady = true;
+
+        while (pendingAudio.length) {
+          ai.send(pendingAudio.shift());
+        }
+      }
+
+      if (
+        event.type === "response.output_audio.delta" ||
+        event.type === "response.audio.delta"
+      ) {
+        if (streamSid && connection.readyState === WebSocket.OPEN) {
+          connection.send(JSON.stringify({
+            event: "media",
+            streamSid,
+            media: {
+              payload: event.delta
+            }
+          }));
+        }
+      }
+
+      if (event.type === "input_audio_buffer.speech_started") {
+        if (streamSid && connection.readyState === WebSocket.OPEN) {
+          connection.send(JSON.stringify({
+            event: "clear",
+            streamSid
+          }));
+        }
+      }
+
+      if (event.type === "error") {
+        app.log.error(event, "Error de OpenAI Realtime");
+      }
+    } catch (error) {
+      app.log.error(error);
+    }
+  });
+
+  connection.on("message", (raw) => {
+    try {
+      const message = JSON.parse(raw.toString());
+
+      if (message.event === "start") {
+        streamSid = message.start.streamSid;
+      }
+
+      if (message.event === "media") {
+        sendAudio(message.media.payload);
+      }
+
+      if (message.event === "stop") {
+        ai.close();
+      }
+    } catch (error) {
+      app.log.error(error);
+    }
+  });
+
+  connection.on("close", () => {
+    if (ai.readyState === WebSocket.OPEN ||
+        ai.readyState === WebSocket.CONNECTING) {
+      ai.close();
+    }
+  });
+
+  ai.on("error", (error) => {
+    app.log.error(error, "Error de conexión con OpenAI");
+  });
+
+  ai.on("close", () => {
+    if (connection.readyState === WebSocket.OPEN) {
+      connection.close();
+    }
+  });
+});
+
+await app.listen({
+  port: PORT,
+  host: "0.0.0.0"
+});
