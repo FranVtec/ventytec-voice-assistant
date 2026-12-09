@@ -312,6 +312,76 @@ async function testZohoConnection() {
 await testZohoConnection();
 
 
+async function buscarZoho(modulo, campo, texto, campos) {
+  const termino = String(texto || "").trim();
+
+  if (!termino || termino.length > 150) {
+    return [];
+  }
+
+  const seguro = termino.replace(
+    /[\\(),]/g, caracter => "\\" + caracter
+  );
+
+  const params = new URLSearchParams({
+    criteria: `(${campo}:equals:${seguro})`,
+    fields: campos,
+    per_page: "20"
+  });
+
+  const resultado = await zohoGet(
+    `${modulo}/search?${params.toString()}`
+  );
+
+  return resultado.data || [];
+}
+
+async function buscarEmpresa(nombre) {
+  const registros = await buscarZoho(
+    "Accounts",
+    "Account_Name",
+    nombre,
+    "Account_Name"
+  );
+
+  return registros.map(r => ({
+    id: r.id,
+    nombre: r.Account_Name
+  }));
+}
+
+async function buscarContacto(email) {
+  const registros = await buscarZoho(
+    "Contacts",
+    "Email",
+    email,
+    "First_Name,Last_Name,Account_Name"
+  );
+
+  return registros.map(r => ({
+    id: r.id,
+    nombre: r.First_Name,
+    apellidos: r.Last_Name,
+    empresa: r.Account_Name?.name || null,
+    empresa_id: r.Account_Name?.id || null
+  }));
+}
+
+async function buscarProducto(nombre) {
+  const registros = await buscarZoho(
+    "Products",
+    "Product_Name",
+    nombre,
+    "Product_Name,Product_Code"
+  );
+
+  return registros.map(r => ({
+    id: r.id,
+    nombre: r.Product_Name,
+    referencia: r.Product_Code
+  }));
+}
+
 async function testZohoModules() {
   const modules = [
     ["Accounts", "Account_Name"],
