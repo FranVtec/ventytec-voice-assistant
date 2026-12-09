@@ -92,6 +92,29 @@ app.get("/media-stream", { websocket: true }, (connection) => {
       session: {
         type: "realtime",
         instructions: INSTRUCTIONS,
+        
+tools: [
+  {
+    type: "function",
+    name: "buscar_producto",
+    description:
+      "Busca maquinaria en el catalogo de Ventytec. " +
+      "Devuelve nombres y referencias, nunca precios.",
+    parameters: {
+      type: "object",
+      properties: {
+        nombre: {
+          type: "string",
+          description: "Nombre o modelo de la maquina"
+        }
+      },
+      required: ["nombre"],
+      additionalProperties: false
+    }
+  }
+],
+tool_choice: "auto",
+
         audio: {
           input: {
             format: { type: "audio/pcmu" },
@@ -110,9 +133,69 @@ app.get("/media-stream", { websocket: true }, (connection) => {
     }));
   });
 
-  ai.on("message", (raw) => {
+  ai.on("message", async (raw) => {
     try {
       const event = JSON.parse(raw.toString());
+      
+if (
+  event.type === "response.function_call_arguments.done" &&
+  event.name === "buscar_producto"
+) {
+  let resultado;
+
+  try {
+    const args = JSON.parse(event.arguments);
+
+    if (
+      typeof args.nombre !== "string" ||
+      !args.nombre.trim() ||
+      args.nombre.length > 150
+    ) {
+      throw new Error("Busqueda no valida");
+    }
+
+    const productos = await buscarProducto(args.nombre);
+
+    resultado = {
+      correcto: true,
+      encontrados: productos.length,
+      productos: productos.map(p => ({
+        nombre: p.nombre,
+        referencia: p.referencia
+      }))
+    };
+
+    app.log.info(
+      `LAURA: BUSQUEDA PRODUCTOS: ${productos.length}`
+    );
+
+  } catch (error) {
+    resultado = {
+      correcto: false,
+      mensaje: "No se pudo consultar el catalogo"
+    };
+
+    app.log.error("LAURA: ERROR BUSQUEDA PRODUCTOS");
+  }
+
+  if (ai.readyState === WebSocket.OPEN) {
+    ai.send(JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "function_call_output",
+        call_id: event.call_id,
+        output: JSON.stringify(resultado)
+      }
+    }));
+
+    ai.send(JSON.stringify({
+      type: "response.create"
+    }));
+  }
+
+  return;
+}
+
 
       if (event.type === "session.updated") {
         openaiReady = true;
