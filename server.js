@@ -193,6 +193,79 @@ app.get("/media-stream", { websocket: true }, (connection) => {
 });
 
 
+const ZOHO_COMMERCIAL = "FRANCISCO JIMENEZ";
+const ZOHO_QUOTE_STAGE = "Borrador";
+
+let zohoAccessToken = null;
+let zohoTokenExpires = 0;
+
+async function getZohoToken() {
+  if (zohoAccessToken && Date.now() < zohoTokenExpires) {
+    return zohoAccessToken;
+  }
+
+  const params = new URLSearchParams({
+    grant_type: "refresh_token",
+    client_id: process.env.ZOHO_CLIENT_ID,
+    client_secret: process.env.ZOHO_CLIENT_SECRET,
+    refresh_token: process.env.ZOHO_REFRESH_TOKEN
+  });
+
+  const response = await fetch(
+    `${process.env.ZOHO_ACCOUNTS_URL}/oauth/v2/token`,
+    {
+      method: "POST",
+      body: params
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok || !data.access_token) {
+    throw new Error("Error de autenticacion en Zoho");
+  }
+
+  zohoAccessToken = data.access_token;
+  zohoTokenExpires = Date.now() +
+    Math.max(0, Number(data.expires_in || 3600) - 120) * 1000;
+
+  return zohoAccessToken;
+}
+
+async function zohoGet(path) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getZohoToken();
+
+    const response = await fetch(
+      `${process.env.ZOHO_API_URL}/crm/v8/${path}`,
+      {
+        headers: {
+          Authorization: `Zoho-oauthtoken ${token}`
+        }
+      }
+    );
+
+    if (response.status === 401 && attempt === 0) {
+      zohoAccessToken = null;
+      zohoTokenExpires = 0;
+      continue;
+    }
+
+    if (response.status === 204) {
+      return { data: [] };
+    }
+
+    if (!response.ok) {
+      throw new Error(`Error Zoho CRM: ${response.status}`);
+    }
+
+    return await response.json();
+  }
+
+  throw new Error("No se pudo conectar con Zoho CRM");
+}
+
+
 async function testZohoConnection() {
   try {
     const params = new URLSearchParams({
