@@ -185,12 +185,59 @@ app.get("/media-stream", { websocket: true }, (connection) => {
     app.log.error(error, "Error de conexión con OpenAI");
   });
 
-  ai.on("close", (code, reason) => {app.log.warm({code, reason: reason.toString()}, "OpenAI WebSocket cerrado");
+  ai.on("close", (code, reason) => {app.log.warn({code, reason: reason.toString()}, "OpenAI WebSocket cerrado");
     if (connection.readyState === WebSocket.OPEN) {
       connection.close();
     }
   });
 });
+
+
+async function testZohoConnection() {
+  try {
+    const params = new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: process.env.ZOHO_CLIENT_ID,
+      client_secret: process.env.ZOHO_CLIENT_SECRET,
+      refresh_token: process.env.ZOHO_REFRESH_TOKEN
+    });
+
+    const tokenResponse = await fetch(
+      `${process.env.ZOHO_ACCOUNTS_URL}/oauth/v2/token`,
+      {
+        method: "POST",
+        body: params
+      }
+    );
+
+    const tokenData = await tokenResponse.json();
+
+    if (!tokenResponse.ok || !tokenData.access_token) {
+      throw new Error(tokenData.error || "Error de autenticacion");
+    }
+
+    const response = await fetch(
+      `${process.env.ZOHO_API_URL}/crm/v8/Accounts?fields=Account_Name&per_page=1`,
+      {
+        headers: {
+          Authorization: `Zoho-oauthtoken ${tokenData.access_token}`
+        }
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Error CRM: ${response.status}`);
+    }
+
+    app.log.info("ZOHO CRM: CONEXION CORRECTA");
+
+  } catch (error) {
+    app.log.error(`ZOHO CRM: ${error.message}`);
+  }
+}
+
+await testZohoConnection();
+
 
 await app.listen({
   port: PORT,
