@@ -406,6 +406,30 @@ async function testZohoModules() {
 
 await testZohoModules();
 
+
+async function testZohoSearch() {
+  try {
+    const empresas = await buscarEmpresa("Alumigonza");
+
+    app.log.info(
+      `BUSQUEDA EMPRESAS: ${empresas.length} resultados`
+    );
+
+    const productos = await buscarProducto("DS-501");
+
+    app.log.info(
+      `BUSQUEDA PRODUCTOS: ${productos.length} resultados`
+    );
+
+  } catch (error) {
+    app.log.error(
+      `ERROR BUSQUEDA ZOHO: ${error.message}`
+    );
+  }
+}
+
+await testZohoSearch();
+
 await app.listen({
   port: PORT,
   host: "0.0.0.0"
