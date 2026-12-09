@@ -312,6 +312,30 @@ async function testZohoConnection() {
 await testZohoConnection();
 
 
+async function testZohoModules() {
+  const modules = [
+    ["Accounts", "Account_Name"],
+    ["Contacts", "Last_Name"],
+    ["Products", "Product_Name"]
+  ];
+
+  for (const [module, field] of modules) {
+    try {
+      await zohoGet(
+        `${module}?fields=${field}&per_page=1`
+      );
+
+      app.log.info(`ZOHO ${module}: OK`);
+    } catch (error) {
+      app.log.error(
+        `ZOHO ${module}: ${error.message}`
+      );
+    }
+  }
+}
+
+await testZohoModules();
+
 await app.listen({
   port: PORT,
   host: "0.0.0.0"
