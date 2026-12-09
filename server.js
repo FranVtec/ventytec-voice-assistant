@@ -93,6 +93,7 @@ app.get("/media-stream", { websocket: true }, (connection) => {
         type: "realtime",
         instructions: INSTRUCTIONS,
         
+
 tools: [
   {
     type: "function",
@@ -109,6 +110,29 @@ tools: [
         }
       },
       required: ["nombre"],
+      additionalProperties: false
+    }
+  },
+  {
+    type: "function",
+    name: "identificar_cliente",
+    description:
+      "Comprueba internamente los datos facilitados " +
+      "por el cliente para preparar un presupuesto. " +
+      "No revela informacion privada del CRM.",
+    parameters: {
+      type: "object",
+      properties: {
+        empresa: {
+          type: "string",
+          description: "Nombre de la empresa"
+        },
+        email: {
+          type: "string",
+          description: "Correo electronico del cliente"
+        }
+      },
+      required: ["empresa", "email"],
       additionalProperties: false
     }
   }
@@ -136,6 +160,60 @@ tool_choice: "auto",
   ai.on("message", async (raw) => {
     try {
       const event = JSON.parse(raw.toString());
+
+if (
+  event.type === "response.function_call_arguments.done" &&
+  event.name === "identificar_cliente"
+) {
+  let resultado;
+
+  try {
+    const args = JSON.parse(event.arguments);
+
+    const cliente = await identificarCliente(
+      args.empresa,
+      args.email
+    );
+
+    resultado = {
+      correcto: cliente.estado !== "datos_invalidos",
+      mensaje: cliente.estado === "datos_invalidos"
+        ? "Solicita nuevamente los datos al cliente"
+        : "Datos recibidos. Continua recogiendo los datos del presupuesto."
+    };
+
+    app.log.info(
+      "LAURA: COMPROBACION CLIENTE COMPLETADA"
+    );
+
+  } catch (error) {
+    resultado = {
+      correcto: false,
+      mensaje: "No se pudo comprobar la informacion"
+    };
+
+    app.log.error(
+      "LAURA: ERROR IDENTIFICACION CLIENTE"
+    );
+  }
+
+  if (ai.readyState === WebSocket.OPEN) {
+    ai.send(JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "function_call_output",
+        call_id: event.call_id,
+        output: JSON.stringify(resultado)
+      }
+    }));
+
+    ai.send(JSON.stringify({
+      type: "response.create"
+    }));
+  }
+
+  return;
+}
       
 if (
   event.type === "response.function_call_arguments.done" &&
@@ -463,6 +541,53 @@ async function buscarProducto(nombre) {
     nombre: r.Product_Name,
     referencia: r.Product_Code
   }));
+}
+
+
+async function identificarCliente(empresa, email) {
+  const nombre = String(empresa || "").trim();
+  const correo = String(email || "").trim().toLowerCase();
+
+  if (
+    !nombre ||
+    nombre.length > 150 ||
+    correo.length > 150 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(correo)
+  ) {
+    return { estado: "datos_invalidos" };
+  }
+
+  const empresas = await buscarEmpresa(nombre);
+  const contactos = await buscarContacto(correo);
+
+  if (empresas.length > 1 || contactos.length > 1) {
+    return { estado: "revision_manual" };
+  }
+
+  if (empresas.length === 1 && contactos.length === 1) {
+    if (contactos[0].empresa_id === empresas[0].id) {
+      return {
+        estado: "cliente_existente",
+        empresa_id: empresas[0].id,
+        contacto_id: contactos[0].id
+      };
+    }
+
+    return { estado: "revision_manual" };
+  }
+
+  if (contactos.length > 0) {
+    return { estado: "revision_manual" };
+  }
+
+  if (empresas.length === 1) {
+    return {
+      estado: "contacto_nuevo",
+      empresa_id: empresas[0].id
+    };
+  }
+
+  return { estado: "cliente_nuevo" };
 }
 
 async function testZohoModules() {
