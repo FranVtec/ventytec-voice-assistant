@@ -1,0 +1,462 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { once, EventEmitter } from "node:events";
+import { createHmac } from "node:crypto";
+import WebSocket from "ws";
+import { buildApp, makeCRM, newCall, makeWriter, identify } from "./server.js";
+
+// Fixtures only. HTTP and WebSocket traffic stays on loopback.
+const ID = n => String(100000000000000000n + BigInt(n));
+const sid = "CA" + "a".repeat(32);
+const env = {OPENAI_API_KEY:"fake",LAURA_CRM_DRAFTS:"true",ZOHO_OWNER_ID:ID(9),
+  LAURA_PUBLIC_ORIGIN:"https://laura.example.invalid",TWILIO_AUTH_TOKEN:"local-only",
+  ZOHO_CLIENT_ID:"local",ZOHO_CLIENT_SECRET:"local",ZOHO_REFRESH_TOKEN:"local",
+  ZOHO_ACCOUNTS_URL:"https://accounts.zoho.eu",ZOHO_API_URL:"https://www.zohoapis.eu"};
+const who = {empresa:"Taller Prueba SL",nombre:"Ana María",apellidos:"López Ruiz",
+  email:"ana@example.invalid",telefono:"+34600000000"};
+const account = {id:ID(1),Account_Name:"TALLER PRUEBA, S.L."};
+const person = {id:ID(2),Account_Name:{id:ID(1)},First_Name:"ANA M.",Last_Name:"LOPEZ RUIZ",Email:who.email};
+function product(n, Product_Name, Ref_Proveedor, Product_Active=true, Unit_Price=1234.56) {
+  return {id:ID(n),Product_Name,Ref_Proveedor,Product_Code:"MAQUINA",Product_Active,Unit_Price};
+}
+const machine = product(3,"TRONZADORA DOBLE CABEZAL 500","DS-501");
+const addon = product(4,"OPT DS-501 IMPRESORA DE ETIQUETAS","OPT DS-501 LABEL");
+const saw = product(5,"JUNQUILLADORA","BS-400");
+const manual = product(6,"JUNQUILLADORA + TOPE MANUAL","BS-400 + MK");
+const unavailable = product(7,"JUNQUILLADORA + TOPE MANUAL","BS-400 + MK 400",false);
+const blade = product(8,"DISCO PARA BS-400",null);
+function database(options={}) {
+  const db = {Accounts:[structuredClone(account)],Contacts:[structuredClone(person)],
+    Products:[machine,addon,saw,manual,unavailable,blade].map(x=>structuredClone(x)),Quotes:[],...options};
+  const writes=[], queries=[];
+  const crm = {
+    async search(module,criteria,fields) {
+      queries.push({module,criteria,fields});
+      let rows=db[module];
+      if (module==="Products") {
+        assert.match(criteria,/Ref_Proveedor:equals/);
+        const key=criteria.match(/Ref_Proveedor:equals:([^)]+)/)[1];
+        rows=rows.filter(p=>[p.Product_Name,p.Ref_Proveedor,p.Product_Code].some(x=>x?.includes(key)));
+      }
+      if (module==="Quotes") rows=rows.filter(q=>criteria.includes(q.Subject.split(" | ")[0]) ||
+        (q.Laura_Key && criteria.includes(q.Laura_Key)));
+      return structuredClone(rows);
+    },
+    async get(module,id) {
+      const row = db[module].find(x=>x.id===id);
+      assert.ok(row);
+      return structuredClone(row);
+    },
+    async insert(module,row) {
+      const id=ID(100+writes.length);
+      writes.push(module);
+      db[module].push({id,...structuredClone(row)});
+      return id;
+    }
+  };
+  return {db,crm,writes,queries};
+}
+const turn = (number=1,yes=true) => ({number,current:()=>true,affirmative:async()=>yes});
+function make(ctx,options={}) {
+  return newCall({crm:ctx.crm,writer:makeWriter(ctx.crm,env),writable:true,sid,...options});
+}
+const find = (c,nombre="DS-501",tipo="maquina") => c.invoke("buscar_producto",{nombre,tipo},turn());
+const prepare = (c,lineas=[{opcion:"P1",cantidad:2}]) => c.invoke("preparar_borrador",{lineas},turn());
+const confirm = (c,t=turn(2),args={confirmado:true}) => c.invoke("guardar_borrador",args,t);
+async function ready(c) {
+  assert.equal((await c.invoke("identificar_cliente",who,turn())).estado,"datos_validados");
+  assert.equal((await find(c)).productos.length,1);
+  assert.equal((await prepare(c)).estado,"pendiente_confirmacion");
+  c.summaryPlayed(1);
+}
+for (const [label,options,expected] of [
+  ["empresa y contacto existentes",{},["Quotes"]],
+  ["cliente nuevo",{Accounts:[],Contacts:[]},["Accounts","Contacts","Quotes"]],
+  ["contacto nuevo en cuenta existente",{Contacts:[]},["Contacts","Quotes"]]
+]) test(label,async()=>{
+  const ctx=database(options), c=make(ctx);
+  await ready(c);
+  assert.deepEqual(ctx.writes,[]);
+  const result=await confirm(c);
+  assert.equal(result.estado,"borrador_verificado");
+  assert.deepEqual(ctx.writes,expected);
+  const q=ctx.db.Quotes[0];
+  assert.equal(q.Quote_Stage,"Borrador");
+  assert.equal(q.COMERCIAL_RESPONSABLE,"FRANCISCO JIMENEZ");
+  assert.equal(q.Owner.id,env.ZOHO_OWNER_ID);
+  assert.equal(q.Contact_Name.id,ctx.db.Contacts[0].id);
+  assert.equal(q.Account_Name.id,ctx.db.Accounts[0].id);
+  assert.equal(ctx.db.Contacts[0].Account_Name.id,q.Account_Name.id);
+  assert.deepEqual(q.Quoted_Items,[{Product_Name:{id:machine.id},Quantity:2,List_Price:1234.56}]);
+  assert.doesNotMatch(JSON.stringify(result),/1234|@|1000000000/);
+});
+test("prioriza razón social y correo frente a nombres comerciales compartidos",async()=>{
+  const ctx=database({Accounts:[account,{id:ID(40),Account_Name:"Otra",NOMBRE_COMERCIAL:"Taller Prueba SL"}]});
+  assert.deepEqual(await identify(ctx.crm,who),{accountId:account.id,contactId:person.id});
+});
+test("DS-501 y DW-241 por Ref_Proveedor sin accesorios ni importes. BS-400 distingue variantes",async()=>{
+  const ctx=database(),c=make(ctx);
+  ctx.db.Products.push(product(32,"SOLDADORA DE DOBLE CABEZAL","DW-241"),
+    product(33,"BS-400",null,true,0),product(34,"MÁQUINA 54 €","BS-400 ADV"));
+  const ds=await find(c,"DS 501"), bs=await find(c,"BS400"), dw=await find(c,"DW-241");
+  assert.deepEqual(ds.productos,[{opcion:"P1",nombre:machine.Product_Name,referencia:"DS-501"}]);
+  assert.deepEqual(bs.productos.map(x=>x.referencia),["BS-400","BS-400 + MK"]);
+  assert.deepEqual(dw.productos.map(x=>x.referencia),["DW-241"]);
+  assert.doesNotMatch(JSON.stringify([ds,bs,dw]),/1234|Unit_Price|1000000000/);
+  const spare=await find(c,"DISCO","repuesto");
+  assert.equal(spare.productos[0].nombre,blade.Product_Name);
+  await c.invoke("identificar_cliente",who,turn());
+  assert.equal((await prepare(c,[{opcion:"P3",cantidad:1},{opcion:"P1",cantidad:2}])).estado,"pendiente_confirmacion");
+  c.summaryPlayed(1);
+  assert.equal((await confirm(c)).estado,"borrador_verificado");
+  assert.deepEqual(ctx.db.Quotes[0].Quoted_Items.map(i=>i.Product_Name.id),[manual.id,machine.id]);
+});
+for(const [label,options] of [
+  ["contacto de otra cuenta",{Contacts:[{...person,Account_Name:{id:ID(21)}}]}],
+  ["varios contactos",{Contacts:[person,{...person,id:ID(45)}]}],
+  ["nombres o razón social ambiguos",{Contacts:[],Accounts:[account,{...account,id:ID(46)}]}],
+  ["nombre distinto con mismo correo",{Contacts:[{...person,First_Name:"Otra"}]}],
+  ["coincidencia parcial de empresa",{Contacts:[],Accounts:[{...account,Account_Name:"Taller Prueba Industrial"}]}],
+  ["teléfono ya usado, correo diferente",{Contacts:[{...person,Email:"otro@example.invalid",Phone:who.telefono}]}]
+]) test("rechaza "+label, async()=>{
+  const ctx=database(options), c=make(ctx);
+  assert.equal((await c.invoke("identificar_cliente",who,turn())).estado,"revision");
+  assert.notEqual((await confirm(c)).estado,"borrador_verificado");
+  assert.equal(ctx.writes.length,0);
+});
+test("datos, opciones, cantidades e intentos de inyectar precios no válidos",async()=>{
+  const ctx=database(), c=make(ctx);
+  for (const change of [{email:"sin-arroba"},{telefono:""},{apellidos:""},{empresa:"<script>"}]) {
+    assert.equal((await c.invoke("identificar_cliente",{...who,...change},turn())).estado,"datos_invalidos");
+  }
+  await ready(c);
+  for (const line of [{opcion:"P1",cantidad:1,List_Price:0},{opcion:ID(3),cantidad:1},
+      ...[1.2,-1,0,101,"1"].map(cantidad=>({opcion:"P1",cantidad}))]) {
+    assert.equal((await prepare(c,[line])).estado,"precisar");
+  }
+  assert.notEqual((await confirm(c)).estado,"borrador_verificado");
+  assert.equal(ctx.writes.length,0);
+});
+test("no hay alta si el resumen no se oyó, el sí llega en el turno incorrecto o hubo rectificación",async()=>{
+  for (const mode of ["sin_marcar","mismo_turno","tarde","no","cambio","falso","extra","interrumpido"]) {
+    const ctx=database(), c=make(ctx);
+    await ready(c);
+    if(mode==="sin_marcar") await prepare(c);
+    if(mode==="cambio") await find(c,"BS-400");
+    const t=turn(mode==="mismo_turno"?1:mode==="tarde"?3:2,mode!=="no");
+    if(mode==="interrumpido") t.current=()=>false;
+    const out=await confirm(c,t,mode==="extra"?{confirmado:true,precio:1}:{confirmado:mode!=="falso"});
+    assert.equal(out.estado,"sin_confirmar",mode);
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("producto inactivo, renombrado o sin tarifa impide incluso el alta de cliente",async()=>{
+  for (const patch of [{Product_Active:false},{Unit_Price:0},{Unit_Price:null},{Ref_Proveedor:"OTRO"},{Product_Name:"Cambio"}]) {
+    const ctx=database({Accounts:[],Contacts:[]}),c=make(ctx);
+    await ready(c);
+    Object.assign(ctx.db.Products[0],patch);
+    assert.equal((await confirm(c)).estado,"revision");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("si la lectura posterior difiere del pedido nunca anuncia éxito",async()=>{
+  for(const patch of [{Quote_Stage:"Negociación"},{Owner:{id:ID(77)}},{COMERCIAL_RESPONSABLE:"OTRO"},
+    {Quoted_Items:[]},{Account_Name:null},{Contact_Name:null},{Discount:10},
+    {Quoted_Items:[{Product_Name:{id:machine.id},Quantity:1,List_Price:1234.56}]}]){
+    const ctx=database(),c=make(ctx),get=ctx.crm.get;
+    await ready(c);
+    ctx.crm.get=async(m,id)=>({...await get(m,id),...(m==="Quotes" && patch)});
+    assert.equal((await confirm(c)).estado,"revision");
+    assert.deepEqual(ctx.writes,["Quotes"]);
+  }
+});
+test("doble confirmación, reinicio y reintento de la misma llamada",async()=>{
+  for (const unique of ["","Laura_Key"]) {
+    const ctx=database(), build=()=>make(ctx,{writer:makeWriter(ctx.crm,{...env,ZOHO_LAURA_UNIQUE_FIELD:unique})});
+    const c=build(); await ready(c);
+    const results=await Promise.all([confirm(c),confirm(c)]);
+    assert.equal(results.filter(x=>x.estado==="borrador_verificado").length,2);
+    const again=build(); await ready(again);
+    assert.equal((await confirm(again)).estado,"borrador_verificado");
+    assert.deepEqual(ctx.writes,["Quotes"]);
+  }
+});
+test("dos llamadas simultáneas con el mismo pedido no duplican altas",async()=>{
+  const ctx=database({Accounts:[],Contacts:[]}), writer=makeWriter(ctx.crm,env);
+  const c=make(ctx,{writer}), d=make(ctx,{writer,sid:"CA"+"b".repeat(32)});
+  await Promise.all([ready(c),ready(d)]);
+  const results=await Promise.all([confirm(c),confirm(d)]);
+  assert.equal(results.filter(x=>x.estado==="borrador_verificado").length,1);
+  assert.deepEqual(ctx.writes,["Accounts","Contacts","Quotes"]);
+});
+test("error incierto tras POST, sin reintento ni alta adicional",async()=>{
+  const ctx=database(), c=make(ctx), insert=ctx.crm.insert;
+  ctx.crm.insert=async(m,row)=>{await insert(m,row);throw Error("timeout");};
+  await ready(c);
+  assert.equal((await confirm(c)).estado,"revision");
+  assert.equal((await confirm(c)).estado,"revision");
+  assert.deepEqual(ctx.writes,["Quotes"]);
+});
+test("OAuth compartido, 204, criterios escapados, 401 solo se reintenta al leer, POST sin automatismos",async()=>{
+  let refresh=0, reads=0, writes=0;
+  const crm=makeCRM(env,async(url,params)=>{
+    if(url.endsWith("/token")) return Response.json({access_token:"test"+(++refresh)});
+    if(params.method==="POST") {
+      const b=JSON.parse(params.body); writes++;
+      assert.deepEqual(b.trigger,[]);
+      assert.deepEqual(b.skip_feature_execution,[{name:"cadences"}]);
+      assert.match(url,/\/crm\/v8\/Quotes$/);
+      return new Response(null,{status:401});
+    }
+    reads++;
+    if(reads===1) return new Response(null,{status:401});
+    if(url.includes("Accounts")) assert.ok(new URL(url).searchParams.get("criteria").includes("A\\, B \\(Sur\\)"));
+    return new Response(null,{status:204});
+  });
+  assert.deepEqual(await identify(crm,{...who,empresa:"A, B (Sur) SL"}),{accountId:undefined,contactId:undefined});
+  assert.equal(refresh,2);
+  assert.equal(reads,3);
+  await assert.rejects(crm.insert("Quotes",{Quote_Stage:"Borrador",COMERCIAL_RESPONSABLE:"FRANCISCO JIMENEZ"}),/http_401/);
+  assert.equal(writes,1);
+  await assert.rejects(crm.insert("Quotes",{Quote_Stage:"Otro"}),/bloqueado/);
+  await assert.rejects(crm.insert("Products",{}),/bloqueado/);
+});
+test("página incompleta o error interno Zoho con HTTP 200 bloquea la operación",async()=>{
+  const crm=makeCRM(env,async url=>url.endsWith("/token")?Response.json({access_token:"local"}):
+    url.includes("/search")?Response.json({data:[],info:{more_records:true}}):Response.json({data:[{status:"error",code:"DUPLICATE_DATA"}]}));
+  await assert.rejects(crm.search("Contacts","(Email:equals:x)","Email"),/incompleto/);
+  await assert.rejects(crm.insert("Contacts",{}),/alta/);
+});
+
+class FakeRealtime extends EventEmitter {
+  readyState=1;
+  sent=[];
+  index=0;
+  send(s){this.sent.push(JSON.parse(s));}
+  close(){this.readyState=3; this.emit("close");}
+  event(type,data={}){this.emit("message",Buffer.from(JSON.stringify({type,...data})));}
+  input(transcript) {
+    const item_id="in_"+(++this.index);
+    this.event("input_audio_buffer.speech_started",{item_id});
+    this.event("input_audio_buffer.committed",{item_id});
+    this.event("conversation.item.input_audio_transcription.completed",{item_id,transcript});
+  }
+  response(output,audio,status="completed") {
+    const id="r_"+(++this.index);
+    this.event("response.created",{response:{id}});
+    if(audio) this.event("response.output_audio.delta",{response_id:id,delta:audio});
+    this.event("response.done",{response:{id,output,status}});
+  }
+  speak(transcript,raw="QUJD",status="completed"){
+    this.response([{type:"message",content:[{type:"audio",transcript}]}],raw,status);
+  }
+  async tool(name,args,ref="tool_"+(++this.index)){
+    this.response([{type:"function_call",name,arguments:JSON.stringify(args),call_id:ref}]);
+    const msg=await waitFor(()=>this.sent.find(x=>x.item?.call_id===ref));
+    return JSON.parse(msg.item.output);
+  }
+}
+async function waitFor(fn){
+  for(let n=0;n<200;n++) {
+    const value=fn();
+    if(value) return value;
+    await new Promise(resolve=>setTimeout(resolve,5));
+  }
+  assert.fail("Tiempo de espera agotado");
+}
+async function setup(t,config=env,initial={}) {
+  const ctx=database(initial), sockets=[], clients=[];
+  const app=await buildApp({env:config,logger:false,crm:ctx.crm,makeSocket:()=>{
+    const rt=new FakeRealtime();
+    sockets.push(rt);
+    setImmediate(()=>{rt.emit("open");rt.event("session.updated");});
+    return rt;
+  }});
+  const base=await app.listen({host:"127.0.0.1",port:0});
+  t.after(async()=>{for(const socket of clients) socket.terminate();await app.close();});
+  const post=async(sign=true)=>{
+    const signature=createHmac("sha1",env.TWILIO_AUTH_TOKEN)
+      .update(env.LAURA_PUBLIC_ORIGIN+"/incoming-callCallSid"+sid+"From+34000000000").digest("base64");
+    return app.inject({method:"POST",url:"/incoming-call",headers:{
+      "content-type":"application/x-www-form-urlencoded","x-forwarded-host":"untrusted.invalid",
+      ...(sign&&{"x-twilio-signature":signature})
+    },payload:"From=%2B34000000000&CallSid="+sid});
+  };
+  const hook=await post();
+  assert.equal(hook.statusCode,200);
+  assert.match(hook.body,/wss:\/\/laura\.example\.invalid\/media-stream/);
+  const grant=hook.body.match(/name="grant" value="(\w+)"/)?.[1];
+  async function connect(token=grant,expect=true) {
+    const ws=new WebSocket(base.replace("http","ws")+"/media-stream");
+    clients.push(ws);
+    const messages=[];
+    ws.on("message",raw=>messages.push(JSON.parse(raw.toString())));
+    await once(ws,"open");
+    const start=sockets.length;
+    const send=e=>ws.send(JSON.stringify(e));
+    const closed=once(ws,"close");
+    send({event:"start",start:{streamSid:"MS1",callSid:sid,customParameters:{grant:token}}});
+    if(!expect) {await closed; assert.equal(sockets.length,start);return;}
+    send({event:"media",media:{payload:"AAAB"}});
+    const rt=await waitFor(()=>sockets[start]);
+    await waitFor(()=>rt.sent.some(x=>x.type==="input_audio_buffer.append"));
+    return {ws,send,messages,rt};
+  }
+  return {...ctx,connect,post,sockets,app,grant};
+}
+test("firma de Twilio, origen fijo y permiso de un solo uso",{timeout:5000}, async t=>{
+  const ctx=await setup(t);
+  assert.equal((await ctx.post(false)).statusCode,403);
+  assert.equal((await ctx.app.inject({url:"/"})).statusCode,200);
+  assert.equal((await ctx.app.inject({url:"/incoming-call"})).statusCode,403);
+  assert.ok(ctx.grant);
+  await ctx.connect("incorrecto",false);
+  await ctx.connect();
+  await ctx.connect(ctx.grant,false);
+  assert.equal(ctx.sockets.length,1);
+});
+test("sin activación explícita o firma configurada solo hay herramientas de consulta",{timeout:5000},async t=>{
+  for(const config of [{...env,LAURA_CRM_DRAFTS:"false"},{...env,TWILIO_AUTH_TOKEN:""}]) {
+    const ctx=await setup(t,config);
+    const {rt}=await ctx.connect();
+    assert.deepEqual(rt.sent[0].session.tools.map(x=>x.name),["buscar_producto","identificar_cliente"]);
+    assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"solo_consulta");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+const summary="Para Taller Prueba, dos unidades de tronzadora doble cabezal quinientos, DS quinientos uno. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
+async function prepareCall(ctx){
+  const line=await ctx.connect(),{rt,messages}=line;
+  const session=rt.sent[0].session;
+  assert.equal(session.audio.input.turn_detection.type,"server_vad");
+  assert.equal(session.audio.input.format.type,"audio/pcmu");
+  assert.equal(session.audio.output.voice,"marin");
+  assert.equal(session.audio.output.format.type,"audio/pcmu");
+  assert.match(rt.sent[1].response.instructions,/Hola, soy Laura/);
+  rt.speak("Hola, soy Laura.");
+  await waitFor(()=>messages.find(x=>x.event==="media"));
+  rt.input("Me gustaría pedir una DS quinientos uno.");
+  assert.equal((await rt.tool("buscar_producto",{nombre:"DS-501",tipo:"maquina"})).productos.length,1);
+  rt.input("Estos son mis datos.");
+  assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados");
+  assert.equal((await rt.tool("preparar_borrador",{lineas:[{opcion:"P1",cantidad:2}]})).estado,"pendiente_confirmacion");
+  assert.match(rt.sent.at(-1).response.instructions,/dos unidades de TRONZADORA DOBLE CABEZAL 500 DS-501/);
+  rt.speak(summary);
+  const mark=await waitFor(()=>messages.find(x=>x.event==="mark"));
+  assert.deepEqual(ctx.writes,[]);
+  return {...line,mark};
+}
+test("llamada local completa con Fastify, WebSocket, OAuth simulado aparte y cuenta nueva",{timeout:6000},async t=>{
+  const ctx=await setup(t,env,{Accounts:[],Contacts:[]});
+  const {rt,send,mark,messages}=await prepareCall(ctx);
+  send(mark);
+  send({event:"media",media:{payload:"AAAA"}});
+  await waitFor(()=>rt.sent.some(x=>x.audio==="AAAA"));
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(ctx.writes,["Accounts","Contacts","Quotes"]);
+  rt.speak("El presupuesto queda en borrador para revisión de Francisco. No se ha enviado.","T0s=");
+  await waitFor(()=>messages.some(x=>x.media?.payload==="T0s="));
+  assert.doesNotMatch(JSON.stringify(rt.sent),/1234\.56|1000000000|Unit_Price|List_Price|@example|local-only/);
+  send({event:"stop"});
+  await waitFor(()=>rt.readyState===3);
+});
+test("una interrupción invalida la marca aunque Twilio la devuelva después del clear",{timeout:5000},async t=>{
+  const ctx=await setup(t);
+  const {rt,send,mark}=await prepareCall(ctx);
+  rt.input("Sí, confirmo");
+  send(mark);
+  send({event:"media",media:{payload:"AAAC"}});
+  await waitFor(()=>rt.sent.some(x=>x.audio==="AAAC"));
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.deepEqual(ctx.writes,[]);
+});
+test("ni una negativa transcrita ni una función cancelada autorizan escrituras",{timeout:5000},async t=>{
+  const ctx=await setup(t);
+  const {rt,send,mark}=await prepareCall(ctx);
+  send(mark);send({event:"media",media:{payload:"AAAD"}});
+  await waitFor(()=>rt.sent.some(x=>x.audio==="AAAD"));
+  rt.input("Sí, confirmo, pero cambia el modelo.");
+  rt.response([{type:"function_call",call_id:"cancelled",name:"guardar_borrador",arguments:'{"confirmado":true}'}],null,"cancelled");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.deepEqual(ctx.writes,[]);
+});
+test("no se reproduce audio con importes, descuentos, éxito ficticio o sin transcripción",{timeout:6000},async t=>{
+  const ctx=await setup(t);
+  const {rt,messages}=await ctx.connect();
+  for(const transcript of ["1234,56 €","El precio son cien euros","Te ofrezco un cinco por ciento","20%","Sale por mil",
+      "Serían 7395","Vale cincuenta","Son 45","Ya está guardado","He registrado tu solicitud.","","Te lo envío."]) {
+    rt.input("consulta");
+    const count=rt.sent.length;
+    rt.speak(transcript,"REFORE8=");
+    await waitFor(()=>rt.sent.length>count);
+    rt.speak("Las condiciones comerciales las revisa Francisco. ¿Quieres solicitar un presupuesto?","T0s=");
+    await waitFor(()=>messages.filter(x=>x.media?.payload==="T0s=").length===rt.sent.filter(x=>x.response?.instructions?.includes("condiciones comerciales")).length);
+  }
+  assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
+  assert.deepEqual(ctx.writes,[]);
+});
+
+for (const [label,body] of [
+  ["cantidad errónea",summary.replace("dos unidades","tres unidades")],
+  ["variante errónea",summary.replace("DS quinientos uno","BS-400")],
+  ["resumen omitido","¿Autorizas el borrador? Di sí, confirmo."],
+  ["empresa equivocada",summary.replace("Taller Prueba","Taller Otro")]
+]) test("bloquea lectura con "+label,{timeout:5000}, async t=>{
+  const ctx=await setup(t);
+  const {rt,messages}=await ctx.connect();
+  rt.input("Quiero un presupuesto.");
+  await rt.tool("buscar_producto",{nombre:"DS-501",tipo:"maquina"});
+  await rt.tool("identificar_cliente",who);
+  await rt.tool("preparar_borrador",{lineas:[{opcion:"P1",cantidad:2}]});
+  const count=rt.sent.length;
+  rt.speak(body);
+  await waitFor(()=>rt.sent.length>count);
+  assert.match(rt.sent.at(-1).response.instructions,/dos unidades de TRONZADORA DOBLE CABEZAL 500 DS-501/);
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.deepEqual(ctx.writes,[]);
+  assert.equal(messages.some(x=>x.event==="mark"||x.event==="media"),false);
+});
+test("la variante con tope manual aparece en la locución y se guarda únicamente la opción elegida",async()=>{
+  const ctx=database(), c=make(ctx);
+  await find(c,"BS-400");
+  await c.invoke("identificar_cliente",who,turn());
+  await prepare(c,[{opcion:"P2",cantidad:1}]);
+  assert.match(c.summary(1),/una unidad de JUNQUILLADORA \+ TOPE MANUAL BS-400 \+ MK/);
+  c.summaryPlayed(1);
+  assert.equal((await confirm(c)).estado,"borrador_verificado");
+  assert.equal(ctx.db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
+});
+test("contrato REST simulado de una llamada con cliente nuevo, lecturas posteriores y permisos mínimos",async()=>{
+  const ctx=database({Accounts:[],Contacts:[]});
+  const routeLog=[];
+  const crm=makeCRM(env,async(url,params)=>{
+    if(url.endsWith("/token")) return Response.json({access_token:"local_token"});
+    const u=new URL(url);
+    const [,root,version,m,action]=u.pathname.split("/");
+    assert.equal(root,"crm");
+    assert.equal(version,"v8");
+    assert.equal(params.headers.Authorization,"Zoho-oauthtoken local_token");
+    assert.ok(["Accounts","Contacts","Products","Quotes"].includes(m));
+    routeLog.push([m,action,params.method]);
+    if (params.method==="POST") {
+      const body=JSON.parse(params.body);
+      assert.equal(action,undefined);
+      assert.deepEqual(body.trigger,[]);
+      assert.deepEqual(body.skip_feature_execution,[{name:"cadences"}]);
+      const id=await ctx.crm.insert(m,body.data[0]);
+      return Response.json({data:[{status:"success",code:"SUCCESS",details:{id}}]},{status:201});
+    }
+    assert.equal(params.method,"GET");
+    assert.ok(u.searchParams.get("fields"));
+    const rows=action==="search"?await ctx.crm.search(m,u.searchParams.get("criteria"),u.searchParams.get("fields")):
+      [await ctx.crm.get(m,action)];
+    return rows.length?Response.json({data:rows}):new Response(null,{status:204});
+  });
+  const c=make({crm});
+  await ready(c);
+  assert.equal((await confirm(c)).estado,"borrador_verificado");
+  assert.deepEqual(ctx.writes,["Accounts","Contacts","Quotes"]);
+  assert.deepEqual(routeLog.at(-1),["Quotes",ctx.db.Quotes[0].id,"GET"]);
+});
