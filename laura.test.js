@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once, EventEmitter } from "node:events";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import WebSocket from "ws";
 import { buildApp, makeCRM, newCall, makeWriter, identify } from "./server.js";
 
@@ -264,7 +264,7 @@ async function waitFor(fn){
   }
   assert.fail("Tiempo de espera agotado");
 }
-async function setup(t,config=env,initial={}) {
+async function setup(t,config=env,initial={},route={From:"+34000000000"}) {
   const ctx=database(initial), sockets=[], clients=[];
   const app=await buildApp({env:config,logger:false,crm:ctx.crm,makeSocket:()=>{
     const rt=new FakeRealtime();
@@ -274,13 +274,15 @@ async function setup(t,config=env,initial={}) {
   }});
   const base=await app.listen({host:"127.0.0.1",port:0});
   t.after(async()=>{for(const socket of clients) socket.terminate();await app.close();});
-  const post=async(sign=true)=>{
+  const post=async(sign=true,details=route)=>{
+    const form=new URLSearchParams({CallSid:sid,...details});
+    const body=[...form.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+v).join("");
     const signature=createHmac("sha1",env.TWILIO_AUTH_TOKEN)
-      .update(env.LAURA_PUBLIC_ORIGIN+"/incoming-callCallSid"+sid+"From+34000000000").digest("base64");
+      .update(env.LAURA_PUBLIC_ORIGIN+"/incoming-call"+body).digest("base64");
     return app.inject({method:"POST",url:"/incoming-call",headers:{
       "content-type":"application/x-www-form-urlencoded","x-forwarded-host":"untrusted.invalid",
       ...(sign&&{"x-twilio-signature":signature})
-    },payload:"From=%2B34000000000&CallSid="+sid});
+    },payload:form.toString()});
   };
   const hook=await post();
   assert.equal(hook.statusCode,200);
@@ -323,6 +325,70 @@ test("sin activación explícita o firma configurada solo hay herramientas de co
     assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"solo_consulta");
     assert.deepEqual(ctx.writes,[]);
   }
+});
+const trialRoute={From:"+34600000000",To:"+34951000000",Direction:"inbound"};
+const trialEnv={...env, LAURA_CRM_DRAFTS:"prueba", LAURA_TRIAL_ROUTE_SHA256:
+  createHash("sha256").update(trialRoute.From+"|"+trialRoute.To).digest("hex")};
+test("la prueba concede borradores únicamente al par de números del POST firmado",{timeout:7000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const other=await ctx.post(true,{...trialRoute,To:"+12025550123"});
+  const otherGrant=other.body.match(/name="grant" value="(\w+)"/)[1];
+  const reader=await ctx.connect(otherGrant);
+  assert.deepEqual(reader.rt.sent[0].session.tools.map(x=>x.name),["buscar_producto","identificar_cliente"]);
+  const authorized=await ctx.connect();
+  assert.equal(authorized.rt.sent[0].session.tools.length,4);
+  assert.ok(authorized.rt.sent[0].session.audio.input.transcription);
+  assert.doesNotMatch(JSON.stringify(authorized.rt.sent),/34600000000|34951000000/);
+  await ctx.connect(ctx.grant,false);
+  assert.deepEqual(ctx.writes,[]);
+});
+test("otra línea, número oculto, desvíos y permisos incompletos mantienen la consulta sin altas",{timeout:7000},async t=>{
+  for (const [changes,settings] of [
+    [{From:"+34600000001"}],[{From:"anonymous"}],[{Direction:"outbound-api"}],
+    [{ForwardedFrom:"+34600000001"}],[{To:""}],[{From:""}],[{Direction:""}],
+    [{},{LAURA_TRIAL_ROUTE_SHA256:""}],[{},{LAURA_CRM_DRAFTS:"true"}],[{},{TWILIO_AUTH_TOKEN:""}]
+  ]) {
+    const ctx=await setup(t,{...trialEnv,...settings},{},{...trialRoute,...changes});
+    const {rt}=await ctx.connect();
+    assert.equal(rt.sent[0].session.tools.length,2);
+    assert.equal(rt.sent[0].session.audio.input.transcription,undefined);
+    assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"solo_consulta");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("en pruebas una ficha ausente no se crea ni permite preparar un presupuesto",{timeout:5000},async t=>{
+  for(const initial of [{Accounts:[],Contacts:[]},{Contacts:[]}]) {
+    const ctx=await setup(t,trialEnv,initial,trialRoute);
+    const {rt}=await ctx.connect();
+    rt.input("Un presupuesto");
+    await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
+    assert.equal((await rt.tool("identificar_cliente",who)).estado,"revision");
+    assert.notEqual((await rt.tool("preparar_borrador",{lineas:[{opcion:"P2",cantidad:1}]})).estado,"pendiente_confirmacion");
+    assert.deepEqual(ctx.writes,[]);
+  }
+  const crm=makeCRM(trialEnv,()=>assert.fail("no se permite POST"));
+  for(const module of ["Accounts","Contacts"]) await assert.rejects(crm.insert(module,{}),/bloqueado/);
+  await assert.rejects(crm.insert("Quotes",{Quote_Stage:"Entregado Comercial",COMERCIAL_RESPONSABLE:"FRANCISCO JIMENEZ"}),/bloqueado/);
+});
+test("llamada de prueba con BS-400 y tope manual, resumen oído, consentimiento y un único borrador",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt,send,messages}=await ctx.connect();
+  rt.input("Quiero la junquilladora de tope manual, una unidad.");
+  assert.equal((await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"})).productos.length,2);
+  assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados");
+  assert.equal((await rt.tool("preparar_borrador",{lineas:[{opcion:"P2",cantidad:1}]})).estado,"pendiente_confirmacion");
+  rt.speak("Para Taller Prueba, una unidad de junquilladora más tope manual be ese cuatrocientos más eme ka. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.");
+  const mark=await waitFor(()=>messages.find(x=>x.event==="mark"));
+  send(mark);
+  send({event:"media",media:{payload:"AAAT"}});
+  await waitFor(()=>rt.sent.some(x=>x.audio==="AAAT"));
+  assert.deepEqual(ctx.writes,[]);
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(ctx.writes,["Quotes"]);
+  assert.equal(ctx.db.Quotes[0].Quote_Stage,"Borrador");
+  assert.equal(ctx.db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
+  assert.doesNotMatch(JSON.stringify(rt.sent),/1234\.56|List_Price|Unit_Price/);
 });
 const summary="Para Taller Prueba, dos unidades de tronzadora doble cabezal quinientos, DS quinientos uno. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
 async function prepareCall(ctx){

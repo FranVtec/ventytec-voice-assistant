@@ -18,6 +18,19 @@ const norm = s => String(s ?? "").normalize("NFD").replace(/\p{M}/gu, "").toLowe
 const simple = s => norm(s).replace(/[^\p{L}\d]/gu, "");
 const firm = s => simple(nameBase(String(s ?? "")));
 const hash = s => createHash("sha256").update(s).digest("hex");
+// El modo de prueba no activa la escritura al volver a versiones anteriores.
+function draftScope(env) {
+  const route = env.LAURA_TRIAL_ROUTE_SHA256;
+  if (env.LAURA_CRM_DRAFTS === "prueba" && /^[a-f0-9]{64}$/.test(route)) return "prueba";
+  if (env.LAURA_CRM_DRAFTS === "true" && route === undefined) return "general";
+  return null;
+}
+function trialMatches(params, route) {
+  const [from,to] = ["From","To"].map(k => params.getAll(k));
+  if (from.length !== 1 || to.length !== 1 || ![from[0],to[0]].every(n=>/^\+[1-9]\d{7,14}$/.test(n))) return false;
+  if (params.getAll("Direction").length !== 1 || params.get("Direction") !== "inbound" || params.get("ForwardedFrom")) return false;
+  return hash(from[0] + "|" + to[0]) === route;
+}
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const invalid = { estado: "revision", mensaje: "No puedo confirmar el registro. Hace falta revisión comercial. No prometas gestiones ni envíos." };
 const saved = { estado: "borrador_verificado", mensaje: "El presupuesto queda en borrador para revisión de Francisco. No se ha enviado." };
@@ -73,6 +86,7 @@ function spokenNumber(n) {
 function oral(text) {
   return simple(norm(text).replace(/\b(?:un|una)\b/g,"uno").replace(/\bguion\b/g," ")
     .replace(/\bde ese\b/g,"ds").replace(/\bbe ese\b/g,"bs").replace(/\bel[e] ese\b/g,"ls")
+    .replace(/\beme (?:ka|k)\b/g,"mk")
     .replace(/\bde (?:uve doble|doble uve)\b/g,"dw").replace(/\bmas\b|\+/g," ")
     .replace(/\d+/g, n=>spokenNumber(Number(n))));
 }
@@ -147,7 +161,8 @@ export function makeCRM(env, transport = fetch) {
       return row;
     },
     async insert(module, row) {
-      if (env.LAURA_CRM_DRAFTS !== "true" || !["Accounts","Contacts","Quotes"].includes(module) ||
+      const scope = draftScope(env);
+      if (!scope || (scope === "prueba" && module !== "Quotes") || !["Accounts","Contacts","Quotes"].includes(module) ||
           (module === "Quotes" && (row.Quote_Stage !== STAGE || row.COMERCIAL_RESPONSABLE !== COMMERCIAL))) fail("bloqueado");
       const [result] = await request(module, null, {
         data: [row], trigger: [], skip_feature_execution: [{ name: "cadences" }]
@@ -253,7 +268,7 @@ export function makeWriter(crm, env, log = () => {}) {
   async function verify(id, expected, marker) {
     const row = await crm.get("Quotes", id, QUOTE + (unique ? "," + unique : ""));
     const lines = row.Quoted_Items;
-    if (row.Quote_Stage !== STAGE || row.COMERCIAL_RESPONSABLE !== COMMERCIAL ||
+    if (![STAGE,"Draft"].includes(row.Quote_Stage) || row.COMERCIAL_RESPONSABLE !== COMMERCIAL ||
         !row.Subject?.startsWith(marker + " | ") || (unique && row[unique] !== expected[unique]) ||
         (owner && row.Owner?.id !== owner) || Number(row.Discount ?? 0) !== 0 ||
         row.Account_Name?.id !== expected.Account_Name.id || row.Contact_Name?.id !== expected.Contact_Name.id ||
@@ -264,7 +279,9 @@ export function makeWriter(crm, env, log = () => {}) {
     return saved;
   }
   async function write(plan, sid, valid) {
-    if (!sidOK(sid) || env.LAURA_CRM_DRAFTS !== "true" || !valid()) fail("bloqueado");
+    const scope = draftScope(env);
+    if (!sidOK(sid) || !scope || !valid()) fail("bloqueado");
+    if (scope === "prueba" && (!plan.client?.accountId || !plan.client.contactId)) fail("cliente");
     for (const [k,v] of recent) if (v <= Date.now()) recent.delete(k);
     const key = hash(sid);
     const marker = "LAURA" + key.slice(0,20).toUpperCase();
@@ -366,7 +383,7 @@ const instructions = writable => [
     "Modo consulta. No puedes guardar solicitudes. Tras validar los datos y concretar el artículo y la cantidad, concluye con esta frase literal «" + readOnlyEnd + "»."
 ].join("\n");
 
-export function newCall({ crm, writer, sid, writable, log = () => {}, active = () => true }) {
+export function newCall({ crm, writer, sid, writable, existingOnly=false, log = () => {}, active = () => true }) {
   const choices = new Map();
   const asked = new Set();
   let who, client, plan, attempt, serial = 0;
@@ -398,6 +415,10 @@ export function newCall({ crm, writer, sid, writable, log = () => {}, active = (
       reset(); who = client = undefined;
       const data = customer(a);
       const found = await identify(crm, data);
+      if (existingOnly && (!found.accountId || !found.contactId)) {
+        log("consulta_cliente_sin_validar");
+        return {estado:"revision", mensaje:"No prepares un borrador ni anuncies gestiones.", frase:reviewEnd};
+      }
       who = data; client = found;
       log("cliente_validado");
       return { estado: "datos_validados", mensaje: "Continúa sin revelar si ya existía una ficha." };
@@ -489,7 +510,7 @@ function safeCode(err) {
 
 // Validate Twilio's form POST. The stream must also present a short-lived,
 // random, single-use grant for the same CallSid before opening Realtime.
-function gateFor(origin, token) {
+function gateFor(origin, token, scope, route) {
   const grants = new Map();
   return {
     issue(req) {
@@ -506,14 +527,17 @@ function gateFor(origin, token) {
       for (const [k,v] of grants) if (Date.now() >= v.until) grants.delete(k);
       if (grants.size >= 1000) return;
       const grant = randomBytes(24).toString("hex");
-      grants.set(grant,{ sid, until:Date.now()+120000 });
+      // Solo cuentan los parámetros del formulario firmado, nunca los que
+      // indica el interlocutor o los que llegan en el WebSocket.
+      const writable = scope === "general" || (scope === "prueba" && trialMatches(params,route));
+      grants.set(grant,{ sid, writable, until:Date.now()+120000 });
       return grant;
     },
     consume(sid, grant) {
       const row = grants.get(grant);
       if (!row || row.sid !== sid || row.until <= Date.now()) return false;
       grants.delete(grant);
-      return true;
+      return {writable:row.writable};
     }
   };
 }
@@ -535,7 +559,8 @@ const affirmative = t => /^(?:si confirmo|confirmo|si lo confirmo|si confirmo gr
 const repeat = phrase => ({ instructions:"Lee literalmente en español solo esta frase. No añadas nada. " + phrase, tool_choice:"none" });
 const open = socket => socket?.readyState === WebSocket.OPEN;
 function bridge(connection, config) {
-  const {env, crm, writer, writable, gate, makeSocket, log} = config;
+  const {env, crm, writer, scope, gate, makeSocket, log} = config;
+  let writable = false;
   let ai, call, streamSid, closed = false, ready = false, speaking = false;
   let number = 0, pendingMark, currentInput, serial = Promise.resolve(), recovery = false;
   const audio = [], replies = new Map(), handled = new Set(), transcripts = new Map();
@@ -671,10 +696,15 @@ function bridge(connection, config) {
       if (e.event === "stop") return stop();
       if (e.event === "start") {
         const {callSid:sid,streamSid:stream,customParameters} = e.start;
-        if (ai || !stream || !sidOK(sid) || (gate && !gate.consume(sid,customParameters?.grant))) return stop();
+        if (ai || !stream || !sidOK(sid)) return stop();
+        const access = gate?.consume(sid,customParameters?.grant);
+        if (gate && !access) return stop();
+        writable = access?.writable === true;
+        log(writable ? "llamada_con_borrador" : "llamada_solo_consulta");
         clearTimeout(startTimer);
         streamSid = stream;
-        call = newCall({ crm,writer,sid,writable,active,log });
+        call = newCall({ crm,writer:writable ? writer : null,sid,writable,active,log,
+          existingOnly:writable && scope === "prueba" });
         const model = encodeURIComponent(env.OPENAI_REALTIME_MODEL || "gpt-realtime");
         ai = makeSocket("wss://api.openai.com/v1/realtime?model=" + model, {
           headers:{Authorization:"Bearer " + env.OPENAI_API_KEY},handshakeTimeout:10000
@@ -708,11 +738,11 @@ export async function buildApp({env=process.env, crm=makeCRM(env), logger=true,
   app.addContentTypeParser("application/x-www-form-urlencoded",{parseAs:"string"},(_req,body,done) => done(null,body));
   const address = new URL(env.LAURA_PUBLIC_ORIGIN || env.RENDER_EXTERNAL_URL || originDefault);
   if (address.protocol !== "https:" || address.href !== address.origin + "/") fail("origen");
-  const gate = env.TWILIO_AUTH_TOKEN ? gateFor(address.origin,env.TWILIO_AUTH_TOKEN) : null;
-  const writable = !!gate && env.LAURA_CRM_DRAFTS === "true";
+  const scope = env.TWILIO_AUTH_TOKEN ? draftScope(env) : null;
+  const gate = env.TWILIO_AUTH_TOKEN ? gateFor(address.origin,env.TWILIO_AUTH_TOKEN,scope,env.LAURA_TRIAL_ROUTE_SHA256) : null;
   const log = event => app.log.info({event},"LAURA");
-  const writer = writable ? makeWriter(crm,env,log) : null;
-  log(writable ? "borradores_habilitados" : "solo_consulta");
+  const writer = scope ? makeWriter(crm,env,log) : null;
+  log(scope === "prueba" ? "borradores_habilitados_prueba_restringida" : scope ? "borradores_habilitados" : "solo_consulta");
   app.get("/",async () => ({status:"ok",service:"Ventytec Voice assistant"}));
   app.all("/incoming-call",async (req,reply) => {
     const grant = gate?.issue(req);
@@ -724,7 +754,7 @@ export async function buildApp({env=process.env, crm=makeCRM(env), logger=true,
   });
   app.get("/media-stream",{websocket:true}, connection => {
     if (!env.OPENAI_API_KEY) return connection.close();
-    bridge(connection,{env,crm,writer,writable,gate,makeSocket,log});
+    bridge(connection,{env,crm,writer,scope,gate,makeSocket,log});
   });
   return app;
 }
