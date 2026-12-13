@@ -38,7 +38,7 @@ const noPrices = "Las condiciones comerciales las revisa Francisco.";
 const readOnlyEnd = "Esta línea está en pruebas. No se ha registrado nada. Para tramitar la solicitud, contacta con el equipo comercial.";
 const reviewEnd = "No he podido validar los datos. Para continuar, contacta con el equipo comercial.";
 const clarify = {
-  nombre: "¿Me indicas tu nombre completo, incluido el segundo nombre si lo tienes, y tus apellidos?",
+  nombre: "¿Me repites tu nombre completo, incluido el segundo nombre si lo tienes, y me deletreas los apellidos uno a uno?",
   empresa: "¿Me puedes confirmar la razón social completa y deletrear el nombre de la empresa?",
   correo: "¿Me puedes deletrear el correo electrónico, incluido el dominio?"
 };
@@ -186,22 +186,31 @@ export function makeCRM(env, transport = fetch) {
 const eq = (key, value) => "(" + key + ":equals:" + value.replace(/[\\(),]/g, "\\$&") + ")";
 const either = parts => parts.reduce((a,b) => "(" + a + "or" + b + ")");
 const nameBase = s => s.replace(/[\s,.-]+(?:s\.?\s*[al]\.?\s*[ul]?\.?|sociedad limitada|sociedad an[oó]nima)$/i,"").trim();
-const samePhone = (a,b) => {
-  const digits = s => String(s ?? "").replace(/\D/g,"").replace(/^00/, "").replace(/^34(?=\d{9}$)/,"");
-  return digits(a) === digits(b);
-};
+const digits = s => String(s ?? "").replace(/\D/g,"").replace(/^00/, "").replace(/^34(?=\d{9}$)/,"");
+const samePhone = (a,b) => !!digits(a) && digits(a) === digits(b);
 const contactFields = "Email,Secondary_Email,First_Name,Last_Name,Account_Name,Phone,Mobile";
-function matchContact(contact, who, companyId) {
-  const actual = norm(contact?.First_Name).split(" ");
-  const spoken = norm(who.nombre).split(" ");
-  const firstName = actual.length === spoken.length && actual.every((word,i) =>
-    simple(word) === simple(spoken[i]) || (/^[a-z]\.$/.test(word) && word[0] === spoken[i][0]));
-  return contact?.Account_Name?.id === companyId && norm(contact.Email) === who.email &&
-    ((firstName && simple(contact.Last_Name) === simple(who.apellidos)) ||
-     simple([contact.First_Name, contact.Last_Name].join(" ")) === simple(who.nombre + " " + who.apellidos));
+const nameWords = s => norm(s).split(/[\s-]+/).map(simple).filter(Boolean);
+function matchContact(contact, who, companyId, callerKey) {
+  if (contact?.Account_Name?.id !== companyId || norm(contact.Email) !== who.email) return false;
+  const first = nameWords(contact.First_Name);
+  const last = nameWords(contact.Last_Name);
+  const spoken = nameWords(who.nombre + " " + who.apellidos);
+  if (!last.length) return false;
+  // El reparto entre nombre y apellidos puede variar al dictarlos. Mantener
+  // el orden completo y expandir solo iniciales que figuren en el nombre de CRM.
+  if ([...first,...last].join("") === spoken.join("")) return true;
+  if (spoken.length < last.length || !last.every((word,i) => word === spoken[spoken.length-last.length+i])) return false;
+  const given = spoken.slice(0,-last.length);
+  if (given.length === first.length && first.every((word,i) =>
+    word === given[i] || (i > 0 && /^[a-z]$/.test(word) && given[i].startsWith(word)))) return true;
+  // Solo en el piloto firmado y con razón social exacta. Para omitir una
+  // segunda inicial deben coincidir el móvil de CRM, el dictado y el de origen.
+  return !!callerKey && first.length === 2 && first[0].length > 1 && /^[a-z]$/.test(first[1]) &&
+    last.length >= 2 && given.length === 1 && first[0] === given[0] &&
+    samePhone(contact.Mobile,who.telefono) && hash(digits(contact.Mobile)) === callerKey;
 }
 // Zoho's text "equals" also matches fragments. Never use the first hit by default.
-export async function identify(crm, who) {
+export async function identify(crm, who, callerKey) {
   const key = nameBase(who.empresa);
   if (!key || !firm(who.empresa)) fail("datos");
   const [accounts, contacts] = await Promise.all([
@@ -225,7 +234,7 @@ export async function identify(crm, who) {
   if (matched.length && !idOK(matched[0].id)) conflict();
   if (!matched.length && contacts.length) conflict("correo");
   if (contacts.some(c => c.id !== matched[0]?.id && norm(c.Secondary_Email) === who.email)) conflict();
-  if (matched.length && !matchContact(matched[0], who, account.id)) conflict("nombre");
+  if (matched.length && !matchContact(matched[0], who, account.id, legal.length === 1 ? callerKey : undefined)) conflict("nombre");
   return { accountId: account?.id, contactId: matched[0]?.id };
 }
 function publicItem(row) {
@@ -311,7 +320,7 @@ export function makeWriter(crm, env, log = () => {}) {
     const before = await crm.search("Quotes", eq(unique || "Subject", unique ? key : marker),
       "Subject" + (unique ? "," + unique : ""));
     if (before.length > 1 || (before.length && !before[0].Subject?.startsWith(marker + " | "))) fail("repetido");
-    let { accountId, contactId } = await identify(crm, who);
+    let { accountId, contactId } = await identify(crm, who, scope === "prueba" ? plan.callerKey : undefined);
     if (accountId !== plan.client.accountId || contactId !== plan.client.contactId ||
         (before.length && (!accountId || !contactId))) fail("cambio_cliente");
     const insert = async (module, data) => {
@@ -371,7 +380,9 @@ const readTools = [
     nombre: string, tipo: { type:"string", enum:["maquina","repuesto"] }
   }),
   tool("identificar_cliente", "Valida en privado los datos dictados. No deduzcas ni inventes ninguno. No escribe.", {
-    empresa: string, nombre: string, apellidos: string, email: string, telefono: string
+    empresa: string, nombre: { ...string, description:"Todos los nombres de pila, incluido el segundo si lo dice." },
+    apellidos: { ...string, description:"Apellidos en orden. Si los deletrea, une las letras tal como las dicta, sin autocorregir." },
+    email: string, telefono: string
   })
 ];
 const draftTools = [
@@ -398,7 +409,8 @@ const instructions = writable => [
     "Modo consulta. No puedes guardar solicitudes. Tras validar los datos y concretar el artículo y la cantidad, concluye con esta frase literal «" + readOnlyEnd + "»."
 ].join("\n");
 
-export function newCall({ crm, writer, sid, writable, existingOnly=false, log = () => {}, active = () => true }) {
+export function newCall({ crm, writer, sid, writable, existingOnly=false, trialCallerKey, log = () => {}, active = () => true }) {
+  const callerKey = writable && existingOnly ? trialCallerKey : undefined;
   const choices = new Map();
   const asked = new Set();
   let who, client, plan, attempt, serial = 0;
@@ -429,7 +441,7 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, log = 
     if (name === "identificar_cliente") {
       reset(); who = client = undefined;
       const data = customer(a);
-      const found = await identify(crm, data);
+      const found = await identify(crm, data, callerKey);
       if (existingOnly && (!found.accountId || !found.contactId)) {
         log("consulta_cliente_sin_validar");
         return {estado:"revision", mensaje:"No prepares un borrador ni anuncies gestiones.", frase:reviewEnd};
@@ -448,7 +460,7 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, log = 
         return { ...choices.get(l.opcion), cantidad:l.cantidad };
       });
       if (new Set(lines.map(l => l.id)).size !== lines.length) fail("precisar");
-      plan = { who, client, lines, turn:turn.number, until:Date.now()+120000 };
+      plan = { who, client, lines, callerKey, turn:turn.number, until:Date.now()+120000 };
       if (!noAmount(summaryText(plan)) || summaryText(plan).length > 600) fail("precisar");
       log("resumen_preparado");
       return { estado: "pendiente_confirmacion",
@@ -562,14 +574,15 @@ function gateFor(origin, token, scope, route) {
       // Solo cuentan los parámetros del formulario firmado, nunca los que
       // indica el interlocutor o los que llegan en el WebSocket.
       const writable = scope === "general" || (scope === "prueba" && trialMatches(params,route));
-      grants.set(grant,{ sid, writable, until:Date.now()+120000 });
+      const trialCallerKey = writable && scope === "prueba" ? hash(digits(params.get("From"))) : undefined;
+      grants.set(grant,{ sid, writable, trialCallerKey, until:Date.now()+120000 });
       return grant;
     },
     consume(sid, grant) {
       const row = grants.get(grant);
       if (!row || row.sid !== sid || row.until <= Date.now()) return false;
       grants.delete(grant);
-      return {writable:row.writable};
+      return {writable:row.writable,trialCallerKey:row.trialCallerKey};
     }
   };
 }
@@ -763,7 +776,7 @@ function bridge(connection, config) {
         clearTimeout(startTimer);
         streamSid = stream;
         call = newCall({ crm,writer:writable ? writer : null,sid,writable,active,log,
-          existingOnly:writable && scope === "prueba" });
+          existingOnly:writable && scope === "prueba",trialCallerKey:access?.trialCallerKey });
         const model = encodeURIComponent(env.OPENAI_REALTIME_MODEL || "gpt-realtime");
         ai = makeSocket("wss://api.openai.com/v1/realtime?model=" + model, {
           headers:{Authorization:"Bearer " + env.OPENAI_API_KEY},handshakeTimeout:10000

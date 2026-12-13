@@ -392,14 +392,14 @@ test("llamada de prueba con BS-400 y tope manual, resumen oído, consentimiento 
 });
 const summary="Para Taller Prueba, dos unidades de tronzadora doble cabezal quinientos, DS quinientos uno. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
 const spokenBS="Para Taller Prueba, una unidad de junquilladora con tope manual, be ese cuatrocientos más eme ka.\n¿Me autorizas a registrar tus datos y el borrador?\r\nDi: «Sí, confirmo».";
-async function bsTrial(t) {
-  const ctx=await setup(t,trialEnv,{},trialRoute);
+async function bsTrial(t,initial={},customer=who) {
+  const ctx=await setup(t,trialEnv,initial,trialRoute);
   const line=await ctx.connect();
   const {rt}=line;
   rt.input("Una BS cuatrocientos con tope manual.");
   const matches=await rt.tool("buscar_producto",{nombre:"Junquilladora BS-400 con tope manual",tipo:"maquina"});
   assert.deepEqual(matches.productos.map(p=>p.referencia),["BS-400","BS-400 + MK"]);
-  assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados");
+  assert.equal((await rt.tool("identificar_cliente",customer)).estado,"datos_validados");
   assert.equal((await rt.tool("preparar_borrador",{lineas:[{opcion:"P2",cantidad:1}]})).estado,"pendiente_confirmacion");
   assert.match(rt.sent.at(-1).response.instructions,/junquilladora con tope manual, be ese cuatrocientos más eme ka/);
   return {...line,...ctx};
@@ -411,6 +411,92 @@ async function played(line) {
   await waitFor(()=>line.rt.sent.some(x=>x.audio==="AAAR"));
   assert.deepEqual(line.writes,[]);
 }
+const mobileContact={...person,Mobile:"600 00 00 00"};
+const shortName={...who,nombre:"Ana",telefono:"600000000"};
+const splitName={...who,nombre:"Ana",apellidos:"María López Ruiz"};
+for (const [label,customer] of [
+  ["segundo nombre transcrito junto a los apellidos",splitName],
+  ["segunda inicial omitida desde el móvil autorizado",shortName]
+]) test(label+" valida dos veces y crea solo el borrador confirmado",{timeout:5000},async t=>{
+  const line=await bsTrial(t,{Contacts:[mobileContact]},customer);
+  const {rt,writes,db,queries}=line;
+  rt.speak(spokenBS);
+  await played(line);
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.equal(queries.filter(q=>q.module==="Contacts").length,2);
+  assert.deepEqual(writes,["Quotes"]);
+  assert.equal(db.Quotes[0].Contact_Name.id,person.id);
+  assert.equal(db.Quotes[0].Quote_Stage,"Borrador");
+  assert.equal(db.Quotes[0].COMERCIAL_RESPONSABLE,"FRANCISCO JIMENEZ");
+  assert.equal(db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
+  assert.deepEqual(db.Contacts,[mobileContact]);
+  assert.doesNotMatch(JSON.stringify(rt.sent),/callerKey|600000000|@example|LOPEZ RUIZ|Unit_Price|List_Price/i);
+});
+test("inicial sin punto, guion y campos separados conservan las palabras en orden",async()=>{
+  const ctx=database({Contacts:[{...person,First_Name:"ANA M"}]});
+  for (const data of [splitName,{...who,nombre:"Ana-María"},{...who,nombre:"Ana María López",apellidos:"Ruiz"}]) {
+    assert.equal((await identify(ctx.crm,data)).contactId,person.id);
+  }
+  for (const data of [shortName,{...who,nombre:"Ana Isabel"},{...who,apellidos:"Ruiz López"}]) {
+    await assert.rejects(identify(ctx.crm,data),/conflicto/);
+  }
+  assert.deepEqual(ctx.writes,[]);
+});
+test("si se omite una inicial, el número dictado o pasado como argumento no sustituye al origen firmado",{timeout:7000},async t=>{
+  const forged={...shortName,trialCallerKey:createHash("sha256").update(shortName.telefono).digest("hex")};
+  for (const [config,route,contact,customer,company] of [
+    [env,trialRoute,mobileContact,forged],
+    [trialEnv,{...trialRoute,From:"+34611111111"},mobileContact,forged],
+    [trialEnv,trialRoute,{...person,Mobile:"611111111"},{...shortName,telefono:"611111111"}],
+    [trialEnv,trialRoute,mobileContact,{...shortName,telefono:"611111111"}],
+    [trialEnv,trialRoute,person,shortName],
+    [trialEnv,trialRoute,mobileContact,shortName,{...account,Account_Name:"Distinta",NOMBRE_COMERCIAL:who.empresa}]
+  ]) {
+    const ctx=await setup(t,config,{Contacts:[contact],Accounts:[company||account]},route);
+    const {rt}=await ctx.connect();
+    assert.equal((await rt.tool("identificar_cliente",customer)).estado,"revision");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("el móvil de prueba no salva apellidos distintos, segundo nombre incompatible, correo duplicado ni empresa errónea",{timeout:7000},async t=>{
+  for (const [customer,contacts] of [
+    [{...shortName,apellidos:"López Ruis"}],
+    [{...shortName,apellidos:"López"}],
+    [{...shortName,nombre:"Otra"}],
+    [{...shortName,nombre:"Ana Isabel"}],
+    [{...shortName,email:"otra@example.invalid"}],
+    [{...shortName,empresa:"Talleres Diferentes SL"}],
+    [shortName,[mobileContact,{...mobileContact,id:ID(30)}]],
+    [shortName,[{...mobileContact,First_Name:"ANA MARIA"}]]
+  ]) {
+    const ctx=await setup(t,trialEnv,{Contacts:contacts||[mobileContact]},trialRoute);
+    const {rt}=await ctx.connect();
+    const out=await rt.tool("identificar_cliente",customer);
+    assert.equal(out.estado,"revision");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("si cambia el móvil antes de confirmar se cancela la excepción y no hay escritura",{timeout:5000},async t=>{
+  const line=await bsTrial(t,{Contacts:[{...mobileContact}]},shortName);
+  line.rt.speak(spokenBS);
+  await played(line);
+  line.db.Contacts[0].Mobile="611111111";
+  line.rt.input("Sí, confirmo.");
+  assert.equal((await line.rt.tool("guardar_borrador",{confirmado:true})).estado,"revision");
+  assert.deepEqual(line.writes,[]);
+});
+test("si los apellidos difieren pide deletrear sin sugerir la ficha y acepta la corrección",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{Contacts:[mobileContact]},trialRoute);
+  const {rt}=await ctx.connect();
+  rt.input("Ana María López Ruis");
+  const out=await rt.tool("identificar_cliente",{...who,apellidos:"López Ruis"});
+  assert.match(out.frase,/deletreas los apellidos/);
+  assert.doesNotMatch(JSON.stringify(out),/López|Ruiz|@|600000000/i);
+  rt.input("Ana María, ele o pe e zeta, erre u i zeta");
+  assert.equal((await rt.tool("identificar_cliente",splitName)).estado,"datos_validados");
+  assert.deepEqual(ctx.writes,[]);
+});
 test("resumen hablado con saltos de línea, marca y sí literal permiten un único borrador verificado",{timeout:5000}, async t=>{
   const line=await bsTrial(t);
   const {rt,db,writes}=line;
