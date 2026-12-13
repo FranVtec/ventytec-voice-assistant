@@ -38,9 +38,14 @@ const noPrices = "Las condiciones comerciales las revisa Francisco.";
 const readOnlyEnd = "Esta línea está en pruebas. No se ha registrado nada. Para tramitar la solicitud, contacta con el equipo comercial.";
 const reviewEnd = "No he podido validar los datos. Para continuar, contacta con el equipo comercial.";
 const clarify = {
-  nombre: "¿Me repites tu nombre completo, incluido el segundo nombre si lo tienes, y me deletreas los apellidos uno a uno?",
+  nombre: "¿Me repites tu nombre completo y tus apellidos, por favor?",
   empresa: "¿Me puedes confirmar la razón social completa y deletrear el nombre de la empresa?",
   correo: "¿Me puedes deletrear el correo electrónico, incluido el dominio?"
+};
+const pilotQuestions = {
+  nombre:"¿Me repites solo tu nombre de pila, por favor?",
+  empresa:"¿Me confirmas el nombre de la empresa para el presupuesto?",
+  correo:"¿Me repites el correo electrónico de contacto, por favor?"
 };
 function conflict(field) {
   const error = new Error("conflicto");
@@ -200,7 +205,7 @@ const digits = s => String(s ?? "").replace(/\D/g,"").replace(/^00/, "").replace
 const samePhone = (a,b) => !!digits(a) && digits(a) === digits(b);
 const contactFields = "Email,Secondary_Email,First_Name,Last_Name,Account_Name,Phone,Mobile";
 const nameWords = s => norm(s).split(/[\s-]+/).map(simple).filter(Boolean);
-function matchContact(contact, who, companyId, callerKey) {
+function matchContact(contact, who, companyId) {
   if (contact?.Account_Name?.id !== companyId || norm(contact.Email) !== who.email) return false;
   const first = nameWords(contact.First_Name);
   const last = nameWords(contact.Last_Name);
@@ -211,16 +216,55 @@ function matchContact(contact, who, companyId, callerKey) {
   if ([...first,...last].join("") === spoken.join("")) return true;
   if (spoken.length < last.length || !last.every((word,i) => word === spoken[spoken.length-last.length+i])) return false;
   const given = spoken.slice(0,-last.length);
-  if (given.length === first.length && first.every((word,i) =>
-    word === given[i] || (i > 0 && /^[a-z]$/.test(word) && given[i].startsWith(word)))) return true;
-  // Solo en el piloto firmado y con razón social exacta. Para omitir una
-  // segunda inicial deben coincidir el móvil de CRM, el dictado y el de origen.
-  return !!callerKey && first.length === 2 && first[0].length > 1 && /^[a-z]$/.test(first[1]) &&
-    last.length >= 2 && given.length === 1 && first[0] === given[0] &&
-    samePhone(contact.Mobile,who.telefono) && hash(digits(contact.Mobile)) === callerKey;
+  return given.length === first.length && first.every((word,i) =>
+    word === given[i] || (i > 0 && /^[a-z]$/.test(word) && given[i].startsWith(word)));
+}
+
+// Línea de pruebas: usar la ficha existente. La voz no identifica el móvil
+// ni proporciona apellidos para cotejar, completar o modificar el contacto.
+function pilotCustomer(a, callerKey) {
+  if (!callerKey) conflict();
+  const field = (value, limit, key) => {
+    try { return clean(value,limit); } catch { conflict(key); }
+  };
+  const nombre = field(a.nombre,120,"nombre").split(/\s+/)[0];
+  const empresa = field(a.empresa,150,"empresa");
+  const email = field(a.email,100,"correo").toLowerCase();
+  if (!/^[\p{L}][\p{L}’'.-]+$/u.test(nombre) || nameWords(nombre)[0]?.length<2) conflict("nombre");
+  if (firm(empresa).length<2 || !/^[\p{L}\d][\p{L}\d &.'’/,+ºª()_-]+$/u.test(empresa)) conflict("empresa");
+  if (!/^[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}$/i.test(email) || email.includes("..")) conflict("correo");
+  if (a.telefono && hash(digits(a.telefono))!==callerKey) conflict("movil");
+  return {nombre,empresa,email};
+}
+async function identifyPilot(crm, who, callerKey) {
+  if (!/^[a-f0-9]{64}$/.test(callerKey || "")) conflict("movil");
+  const [accounts,contacts] = await Promise.all([
+    crm.search("Accounts",eq("Account_Name",nameBase(who.empresa)),"Account_Name"),
+    crm.search("Contacts",either([eq("Email",who.email),eq("Secondary_Email",who.email)]),
+      "First_Name,Email,Secondary_Email,Mobile,Account_Name")
+  ]);
+  const linked = contacts.filter(c=>norm(c.Email)===who.email);
+  if (!linked.length) conflict("correo");
+  const [person] = linked;
+  if (linked.length!==1 || !idOK(person.id) ||
+      contacts.some(c=>c.id!==person.id && norm(c.Secondary_Email)===who.email)) conflict();
+  const companies = accounts.filter(c=>firm(c.Account_Name)===firm(who.empresa));
+  if (!companies.length) conflict("empresa");
+  if (companies.length!==1 || !idOK(companies[0].id)) conflict();
+  if (person.Account_Name?.id!==companies[0].id) conflict("empresa");
+  const mobile = digits(person.Mobile);
+  if (!/^\d{8,15}$/.test(mobile) || hash(mobile)!==callerKey) conflict("movil");
+  const first = nameWords(person.First_Name)[0];
+  if (!first || first.length<2 || first!==nameWords(who.nombre)[0]) conflict("nombre");
+  // El móvil debe pertenecer a un único contacto, también al releer antes de guardar.
+  const byMobile = await crm.search("Contacts",eq("Mobile",mobile),"Mobile,Email,Account_Name");
+  const owners = byMobile.filter(c=>samePhone(c.Mobile,mobile));
+  if (owners.length!==1 || owners[0].id!==person.id || norm(owners[0].Email)!==who.email ||
+      owners[0].Account_Name?.id!==companies[0].id) conflict("movil");
+  return {accountId:companies[0].id,contactId:person.id};
 }
 // Zoho's text "equals" also matches fragments. Never use the first hit by default.
-export async function identify(crm, who, callerKey) {
+export async function identify(crm, who) {
   const key = nameBase(who.empresa);
   if (!key || !firm(who.empresa)) fail("datos");
   const [accounts, contacts] = await Promise.all([
@@ -244,7 +288,7 @@ export async function identify(crm, who, callerKey) {
   if (matched.length && !idOK(matched[0].id)) conflict();
   if (!matched.length && contacts.length) conflict("correo");
   if (contacts.some(c => c.id !== matched[0]?.id && norm(c.Secondary_Email) === who.email)) conflict();
-  if (matched.length && !matchContact(matched[0], who, account.id, legal.length === 1 ? callerKey : undefined)) conflict("nombre");
+  if (matched.length && !matchContact(matched[0], who, account.id)) conflict("nombre");
   return { accountId: account?.id, contactId: matched[0]?.id };
 }
 function publicItem(row) {
@@ -384,7 +428,8 @@ export function makeWriter(crm, env, log = () => {}) {
     const before = await crm.search("Quotes", eq(unique || "Subject", unique ? key : marker),
       "Subject" + (unique ? "," + unique : ""));
     if (before.length > 1 || (before.length && !before[0].Subject?.startsWith(marker + " | "))) fail("repetido");
-    let { accountId, contactId } = await identify(crm, who, scope === "prueba" ? plan.callerKey : undefined);
+    let { accountId, contactId } = scope === "prueba"
+      ? await identifyPilot(crm,who,plan.callerKey) : await identify(crm,who);
     if (accountId !== plan.client.accountId || contactId !== plan.client.contactId ||
         (before.length && (!accountId || !contactId))) fail("cambio_cliente");
     const insert = async (module, data) => {
@@ -449,6 +494,11 @@ const readTools = [
     email: string, telefono: string
   })
 ];
+const pilotTool = tool("identificar_cliente","Comprueba los tres datos indicados por el cliente. No inventes datos y no pidas ningún otro.",{
+  nombre:{...string,description:"Solo el primer nombre de pila, aunque facilite el nombre completo."},
+  empresa:{...string,description:"Razón social de la empresa."},
+  email:{...string,description:"Correo electrónico de contacto."}
+});
 const draftTools = [
   tool("preparar_borrador", "Usa las opciones elegidas de buscar_producto. Una máquina con tope manual es una sola línea. Nunca elijas por el cliente. No guarda nada.", {
     lineas: { type:"array", minItems:1, maxItems:12,
@@ -459,7 +509,7 @@ const draftTools = [
     confirmado: { type:"boolean" }
   })
 ];
-const instructions = writable => [
+const instructions = (writable,pilot) => [
   "Eres Laura, asistente virtual de Ventytec Soluciones, especialistas en maquinaria de aluminio y PVC.",
   "Habla en español de España, de forma natural, breve y amable. Una pregunta cada vez.",
   "Nunca comuniques, calcules, estimes, compares, confirmes ni repitas importes, precios, tarifas, impuestos o descuentos. Ni siquiera los dictados por el interlocutor.",
@@ -468,7 +518,9 @@ const instructions = writable => [
   "Usa buscar_producto con el modelo corto antes de pronunciarlo. Conserva lo que ya te hayan dicho. Una máquina significa una unidad. No vuelvas a preguntar la cantidad ni la versión si ya están claras.",
   "Si el cliente dice una BS-400 con tope manual y consta en catálogo, ya eligió una unidad de BS-400 + MK. Es una sola línea. No pidas más especificaciones, medidas, códigos ni referencias internas. Si falta elegir entre las dos, pregunta «"+bsQuestion+"». Nunca supongas que quiere la básica.",
   "Nunca pidas más detalles en general. Pregunta únicamente por el dato que falte con opciones comprensibles del catálogo. Corrige por tu cuenta los errores internos de las herramientas. No mezcles máquinas y accesorios.",
-  "Para una solicitud de presupuesto, pide el nombre completo con sus apellidos y segundo nombre si lo tiene, razón social completa, teléfono y correo. No leas el teléfono en voz alta. Pide deletrear el correo si hay dudas. No inventes datos. Usa identificar_cliente.",
+  pilot ?
+    "Para identificar al cliente solo necesitas su primer nombre de pila, el nombre de la empresa y el correo electrónico. Pide únicamente lo que falte. No pidas nunca nombre completo, apellidos, segundo nombre, deletreo del nombre ni teléfono. Si te da su nombre completo usa solo el primer nombre. El servidor comprueba el móvil. Con los tres datos usa identificar_cliente de inmediato. No inventes datos." :
+    "Para una solicitud de presupuesto, pide el nombre completo con sus apellidos y segundo nombre si lo tiene, razón social completa, teléfono y correo. No leas el teléfono en voz alta. Pide deletrear el correo si hay dudas. No inventes datos. Usa identificar_cliente.",
   "Si se pide aclarar un dato, espera a que el cliente lo dicte. Conserva los demás y vuelve a usar identificar_cliente solo tras su respuesta. No sugieras datos ni reveles si existe una ficha. No repitas la pregunta si ya se requiere revisión comercial.",
   "No inventes referencias, condiciones, disponibilidad, características, citas o acciones. No envíes correos. Para incidencias o servicios sin artículo identificable indica que hace falta atención del equipo.",
   writable ?
@@ -574,12 +626,8 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, trialC
     }
     if (name === "identificar_cliente") {
       reset(); who = client = undefined;
-      const data = customer(a);
-      const found = await identify(crm, data, callerKey);
-      if (existingOnly && (!found.accountId || !found.contactId)) {
-        log("consulta_cliente_sin_validar");
-        return {estado:"revision", mensaje:"No prepares un borrador ni anuncies gestiones.", frase:reviewEnd};
-      }
+      const data = existingOnly ? pilotCustomer(a,callerKey) : customer(a);
+      const found = existingOnly ? await identifyPilot(crm,data,callerKey) : await identify(crm,data);
       who = data; client = found;
       log("cliente_validado");
       return { estado: "datos_validados", ...(writable && latest.length ? {productos:latest} : {}),
@@ -646,6 +694,7 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, trialC
   function blockedReason(text) {
     if (!noAmount(text)) return commercialText(text) ? "comercial" : "formato";
     const t = norm(text);
+    if (callerKey && /\b(?:apellidos?|nombre completo|segundo nombre|telefono|movil|deletre\w* (?:el |tu )?nombre|letra (?:por|a) letra)\b/.test(t)) return "datos_innecesarios";
     // Excepciones cerradas para avisos completos, sin admitir una afirmación añadida.
     if (!writable && [readOnlyEnd,"No se ha registrado nada.","No he guardado nada."].some(s => simple(s) === simple(t))) return null;
     if (!verified && /\b(?:he|hemos|ha|queda|quedo|esta|fue|ya esta)\s+(?:sido\s+)?(?:registrad|guardad|cread|preparad|anotad|enviad)\w*/.test(t)) return "registro";
@@ -655,7 +704,7 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, trialC
     const permitted = new Set((known.match(/\d+/g)||[]).map(Number));
     for (const l of plan?.lines || []) permitted.add(l.cantidad);
     let numbers = t;
-    if (who) numbers = numbers.replace(/[+\d][\d -]{6,}\d/g, s => samePhone(s,who.telefono)?"":s);
+    if (who?.telefono) numbers = numbers.replace(/[+\d][\d -]{6,}\d/g, s => samePhone(s,who.telefono)?"":s);
     return (numbers.match(/\d{3,}/g)||[]).every(n=>permitted.has(Number(n))) ? null : "cifras";
   }
   return {
@@ -667,7 +716,7 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, trialC
       if (!order.variant && family.size===2) return prompt("elegir_tope",bsQuestion);
       if (order.variant && !family.has(order.variant)) return prompt("variante_no_disponible",productReview);
       if (!order.quantity) return prompt("cantidad",quantityQuestion);
-      if (!who) return prompt("identificar","¿Me indicas tu nombre completo y tus apellidos?");
+      if (!who) return prompt("identificar",callerKey ? "¿Me indicas tu nombre de pila, por favor?" : "¿Me indicas tu nombre completo y tus apellidos?");
       return fromSpeech(turn) || prompt("revision",productReview);
     },
     summary(number) { return plan?.turn === number ? summaryText(plan) : ""; },
@@ -696,11 +745,12 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, trialC
       catch (err) {
         reset();
         if (name === "identificar_cliente" && err.message === "conflicto") {
-          const field = Object.hasOwn(clarify,err.field) ? err.field : null;
-          log("consulta_conflicto_" + (field || "ambiguo"));
+          const questions = existingOnly ? pilotQuestions : clarify;
+          const field = Object.hasOwn(questions,err.field) ? err.field : null;
+          log("consulta_conflicto_" + (field || (err.field==="movil" ? "movil" : "ambiguo")));
           if (field && !asked.has(field)) {
             asked.add(field);
-            return {estado:"revision", mensaje:"Pregunta solo esto y espera una respuesta antes de volver a validar.", frase:clarify[field]};
+            return {estado:"revision", mensaje:"Pregunta solo esto y espera una respuesta antes de volver a validar.", frase:questions[field]};
           }
           return {estado:"revision", mensaje:"Se necesita revisión comercial. No insistas ni confirmes gestiones.", frase:reviewEnd};
         }
@@ -750,15 +800,15 @@ function gateFor(origin, token, scope, route) {
     }
   };
 }
-function session(env, writable) {
+function session(env, writable, pilot) {
   const input = {
     format:{type:"audio/pcmu"},
     turn_detection:{type:"server_vad",create_response:true,interrupt_response:true}
   };
   if (writable) input.transcription = {model:env.LAURA_TRANSCRIBE_MODEL || "gpt-4o-mini-transcribe",language:"es"};
   return {
-    type:"realtime", instructions:instructions(writable),
-    tools: writable ? [...readTools,...draftTools] : readTools,
+    type:"realtime", instructions:instructions(writable,pilot),
+    tools: writable ? [readTools[0],pilot ? pilotTool : readTools[1],...draftTools] : readTools,
     tool_choice:"auto", audio:{input,output:{format:{type:"audio/pcmu"},voice:"marin"}}
   };
 }
@@ -889,6 +939,7 @@ function bridge(connection, config) {
       if (!recovery) {
         recovery = true;
         if (isSummary) ask(repeat(call.spokenSummary(number)));
+        else if (reason==="datos_innecesarios") ask({instructions:"Pide solo el dato pendiente entre nombre de pila, empresa y correo. Si ya constan los tres, usa identificar_cliente ahora. No repitas preguntas ni leas datos personales."});
         else if (reason === "comercial") ask(repeat(noPrices));
         else if (reason === "registro" || reason === "envio") ask(repeat(writable ?
           "No puedo confirmar esa gestión. Hace falta revisarla con el equipo comercial." : readOnlyEnd));
@@ -972,7 +1023,7 @@ function bridge(connection, config) {
         ai = makeSocket("wss://api.openai.com/v1/realtime?model=" + model, {
           headers:{Authorization:"Bearer " + env.OPENAI_API_KEY},handshakeTimeout:10000
         });
-        ai.on("open",() => send(ai,{type:"session.update",session:session(env,writable)}));
+        ai.on("open",() => send(ai,{type:"session.update",session:session(env,writable,writable && scope==="prueba")}));
         ai.on("message",receive);
         ai.on("error",() => { log("conexion_realtime"); stop(); });
         ai.on("close",stop);

@@ -15,7 +15,7 @@ const env = {OPENAI_API_KEY:"fake",LAURA_CRM_DRAFTS:"true",ZOHO_OWNER_ID:ID(9),
 const who = {empresa:"Taller Prueba SL",nombre:"Ana María",apellidos:"López Ruiz",
   email:"ana@example.invalid",telefono:"+34600000000"};
 const account = {id:ID(1),Account_Name:"TALLER PRUEBA, S.L."};
-const person = {id:ID(2),Account_Name:{id:ID(1)},First_Name:"ANA M.",Last_Name:"LOPEZ RUIZ",Email:who.email};
+const person = {id:ID(2),Account_Name:{id:ID(1)},First_Name:"ANA M.",Last_Name:"LOPEZ RUIZ",Email:who.email,Mobile:"0034 600 00 00 00"};
 function product(n, Product_Name, Ref_Proveedor, Product_Active=true, Unit_Price=1234.56) {
   return {id:ID(n),Product_Name,Ref_Proveedor,Product_Code:"MAQUINA",Product_Active,Unit_Price};
 }
@@ -337,6 +337,8 @@ test("la prueba concede borradores únicamente al par de números del POST firma
   assert.deepEqual(reader.rt.sent[0].session.tools.map(x=>x.name),["buscar_producto","identificar_cliente"]);
   const authorized=await ctx.connect();
   assert.equal(authorized.rt.sent[0].session.tools.length,4);
+  assert.deepEqual(authorized.rt.sent[0].session.tools[1].parameters.required,["nombre","empresa","email"]);
+  assert.deepEqual(reader.rt.sent[0].session.tools[1].parameters.required,["empresa","nombre","apellidos","email","telefono"]);
   assert.ok(authorized.rt.sent[0].session.audio.input.transcription);
   assert.doesNotMatch(JSON.stringify(authorized.rt.sent),/34600000000|34951000000/);
   await ctx.connect(ctx.grant,false);
@@ -587,7 +589,9 @@ for (const [label,customer] of [
   await played(line);
   rt.input("Sí, confirmo.");
   assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
-  assert.equal(queries.filter(q=>q.module==="Contacts").length,2);
+  assert.equal(queries.filter(q=>q.module==="Contacts" && q.criteria.includes("Email:equals")).length,2);
+  assert.equal(queries.filter(q=>q.module==="Contacts" && q.criteria.includes("Mobile:equals")).length,2);
+  assert.ok(queries.every(q=>!q.fields.includes("Last_Name")));
   assert.deepEqual(writes,["Quotes"]);
   assert.equal(db.Quotes[0].Contact_Name.id,person.id);
   assert.equal(db.Quotes[0].Quote_Stage,"Borrador");
@@ -613,7 +617,7 @@ test("si se omite una inicial, el número dictado o pasado como argumento no sus
     [trialEnv,{...trialRoute,From:"+34611111111"},mobileContact,forged],
     [trialEnv,trialRoute,{...person,Mobile:"611111111"},{...shortName,telefono:"611111111"}],
     [trialEnv,trialRoute,mobileContact,{...shortName,telefono:"611111111"}],
-    [trialEnv,trialRoute,person,shortName],
+    [trialEnv,trialRoute,{...person,Mobile:null},shortName],
     [trialEnv,trialRoute,mobileContact,shortName,{...account,Account_Name:"Distinta",NOMBRE_COMERCIAL:who.empresa}]
   ]) {
     const ctx=await setup(t,config,{Contacts:[contact],Accounts:[company||account]},route);
@@ -622,16 +626,25 @@ test("si se omite una inicial, el número dictado o pasado como argumento no sus
     assert.deepEqual(ctx.writes,[]);
   }
 });
-test("el móvil de prueba no salva apellidos distintos, segundo nombre incompatible, correo duplicado ni empresa errónea",{timeout:7000},async t=>{
+test("en general se mantiene la comprobación completa de nombre y apellidos",async()=>{
+  const ctx=database();
+  for (const data of [{...who,apellidos:"López Ruis"},shortName,{...who,nombre:"Ana Isabel"},{...who,apellidos:"López"}]) {
+    await assert.rejects(identify(ctx.crm,data),/conflicto/);
+  }
+  assert.deepEqual(ctx.writes,[]);
+});
+test("el móvil del piloto no basta con otro nombre, correo duplicado o empresa errónea",{timeout:7000},async t=>{
   for (const [customer,contacts] of [
-    [{...shortName,apellidos:"López Ruis"}],
-    [{...shortName,apellidos:"López"}],
     [{...shortName,nombre:"Otra"}],
-    [{...shortName,nombre:"Ana Isabel"}],
+    [{...shortName,nombre:"Anabel"}],
     [{...shortName,email:"otra@example.invalid"}],
     [{...shortName,empresa:"Talleres Diferentes SL"}],
     [shortName,[mobileContact,{...mobileContact,id:ID(30)}]],
-    [shortName,[{...mobileContact,First_Name:"ANA MARIA"}]]
+    [shortName,[mobileContact,{...mobileContact,id:ID(30),Email:"otra@example.invalid"}]],
+    [shortName,[mobileContact,{...mobileContact,id:ID(30),Mobile:"611111111",Email:"otra@example.invalid",Secondary_Email:who.email}]],
+    [shortName,[{...mobileContact,First_Name:"A."}]],
+    [shortName,[{...mobileContact,Account_Name:{id:ID(20)}}]],
+    [who,[{...mobileContact,Mobile:"611111111"}]]
   ]) {
     const ctx=await setup(t,trialEnv,{Contacts:contacts||[mobileContact]},trialRoute);
     const {rt}=await ctx.connect();
@@ -649,15 +662,83 @@ test("si cambia el móvil antes de confirmar se cancela la excepción y no hay e
   assert.equal((await line.rt.tool("guardar_borrador",{confirmado:true})).estado,"revision");
   assert.deepEqual(line.writes,[]);
 });
-test("si los apellidos difieren pide deletrear sin sugerir la ficha y acepta la corrección",{timeout:5000},async t=>{
+const pilotData={nombre:"Ana",empresa:who.empresa,email:who.email};
+test("un pedido por voz llega al borrador usando únicamente nombre de pila, empresa y correo",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const line=await ctx.connect();
+  const {rt}=line;
+  rt.input("Me gustaría un presupuesto de una BS-400 con tope manual");
+  await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
+  rt.input("Soy Ana María López Ruis, Taller Prueba.");
+  rt.input("Mi correo es ana arroba example punto invalid.");
+  const result=await rt.tool("identificar_cliente",pilotData);
+  assert.equal(result.estado,"pendiente_confirmacion");
+  assert.match(rt.sent.at(-1).response.instructions,/cuatrocientos con tope manual/);
+  rt.speak("Para Taller Prueba, una junquilladora be ese cuatrocientos con tope manual. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.");
+  await played({...ctx,...line});
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(ctx.writes,["Quotes"]);
+  assert.equal(ctx.db.Quotes[0].Quote_Stage,"Borrador");
+  assert.equal(ctx.db.Quotes[0].COMERCIAL_RESPONSABLE,"FRANCISCO JIMENEZ");
+  assert.equal(ctx.db.Quotes[0].Contact_Name.id,person.id);
+  assert.equal(ctx.db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
+  assert.deepEqual(ctx.db.Contacts,[person]);
+  assert.doesNotMatch(JSON.stringify(rt.sent),/600 00|600000000|@example|LOPEZ RUIZ|Unit_Price|List_Price/i);
+});
+test("el piloto usa solo el primer nombre aunque lleguen apellidos mal transcritos",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt}=await ctx.connect();
+  for (const input of [pilotData,{...pilotData,nombre:"Ana María López Ruis"},{...who,apellidos:"López Ruis"}]) {
+    const r=await rt.tool("identificar_cliente",input);
+    assert.equal(r.estado,"datos_validados");
+    assert.ok(!r.frase);
+  }
+  assert.deepEqual(ctx.writes,[]);
+});
+test("si el nombre no coincide solo pide el de pila y admite una corrección",{timeout:5000},async t=>{
   const ctx=await setup(t,trialEnv,{Contacts:[mobileContact]},trialRoute);
   const {rt}=await ctx.connect();
-  rt.input("Ana María López Ruis");
-  const out=await rt.tool("identificar_cliente",{...who,apellidos:"López Ruis"});
-  assert.match(out.frase,/deletreas los apellidos/);
-  assert.doesNotMatch(JSON.stringify(out),/López|Ruiz|@|600000000/i);
-  rt.input("Ana María, ele o pe e zeta, erre u i zeta");
-  assert.equal((await rt.tool("identificar_cliente",splitName)).estado,"datos_validados");
+  rt.input("Andrea.");
+  const out=await rt.tool("identificar_cliente",{...pilotData,nombre:"Andrea"});
+  assert.match(out.frase,/nombre de pila/);
+  assert.doesNotMatch(JSON.stringify(out),/López|Ruiz|@|600000000|apellidos|deletre/i);
+  rt.input("Ana");
+  assert.equal((await rt.tool("identificar_cliente",pilotData)).estado,"datos_validados");
+  assert.deepEqual(ctx.writes,[]);
+});
+test("la prueba descarta una petición de deletreo de apellidos antes de enviar audio",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt,messages}=await ctx.connect();
+  for (const phrase of ["¿Me deletreas los apellidos?","Dime tu nombre completo","Dime tu teléfono","¿Me lo dices letra por letra?"]) {
+    rt.input("Ana");
+    const n=rt.sent.length;
+    rt.speak(phrase,"REFORE8=");
+    await waitFor(()=>rt.sent.length>n);
+    assert.match(rt.sent.at(-1).response.instructions,/nombre de pila, empresa y correo/);
+  }
+  assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
+  assert.deepEqual(ctx.writes,[]);
+});
+test("no se admite un contacto alternativo ni una empresa ambigua al confirmar",{timeout:5000},async t=>{
+  for(const field of ["empresa","contacto","correo","nuevo"]) {
+    const line=await bsTrial(t,{},pilotData);
+    line.rt.speak(spokenBS);
+    await played(line);
+    if(field==="empresa") line.db.Accounts.push({...account,id:ID(29)});
+    if(field==="contacto") line.db.Contacts[0].id=ID(22);
+    if(field==="correo") line.db.Contacts[0].Email="otro@example.invalid";
+    if(field==="nuevo") line.db.Contacts.push({...person,id:ID(22),Email:"otro@example.invalid"});
+    line.rt.input("Sí, confirmo.");
+    assert.equal((await line.rt.tool("guardar_borrador",{confirmado:true})).estado,"revision");
+    assert.deepEqual(line.writes,[]);
+  }
+});
+test("no basta con dictar el móvil o inyectar una clave en el piloto sin firma",async()=>{
+  const ctx=database(), c=make(ctx,{existingOnly:true});
+  const result=await c.invoke("identificar_cliente",{...who,trialCallerKey:createHash("sha256").update("600000000").digest("hex")},turn());
+  assert.equal(result.estado,"revision");
+  assert.equal(ctx.queries.length,0);
   assert.deepEqual(ctx.writes,[]);
 });
 test("resumen hablado con saltos de línea, marca y sí literal permiten un único borrador verificado",{timeout:5000}, async t=>{
