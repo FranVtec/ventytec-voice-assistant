@@ -390,9 +390,96 @@ test("no se reproduce audio con importes, descuentos, éxito ficticio o sin tran
     const count=rt.sent.length;
     rt.speak(transcript,"REFORE8=");
     await waitFor(()=>rt.sent.length>count);
-    rt.speak("Las condiciones comerciales las revisa Francisco. ¿Quieres solicitar un presupuesto?","T0s=");
-    await waitFor(()=>messages.filter(x=>x.media?.payload==="T0s=").length===rt.sent.filter(x=>x.response?.instructions?.includes("condiciones comerciales")).length);
+    const recovery=rt.sent.at(-1).response;
+    assert.equal(recovery.tool_choice,"none");
+    const played=messages.filter(x=>x.media?.payload==="T0s=").length;
+    rt.speak(recovery.instructions.includes("condiciones comerciales") ?
+      "Las condiciones comerciales las revisa Francisco." :
+      "¿Me lo puedes aclarar, por favor?","T0s=");
+    await waitFor(()=>messages.filter(x=>x.media?.payload==="T0s=").length===played+1);
   }
+  assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
+  assert.deepEqual(ctx.writes,[]);
+});
+test("una petición económica no vuelve a ofrecer el presupuesto y un número sin verificar no cambia de tema",{timeout:5000}, async t=>{
+  const ctx=await setup(t,{...env,LAURA_CRM_DRAFTS:"false"});
+  const {rt,messages}=await ctx.connect();
+  for (const [phrase,commercial] of [["Cuesta 950 euros.",true],["¿Me confirmas el número 612345678?",false]]) {
+    rt.input("Consulta");
+    const count=rt.sent.length;
+    rt.speak(phrase,"REFORE8=");
+    await waitFor(()=>rt.sent.length>count);
+    const recovery=rt.sent.at(-1).response.instructions;
+    assert.equal(recovery.includes("condiciones comerciales"),commercial);
+    assert.doesNotMatch(recovery,/solicitar un presupuesto|950|612345678/);
+  }
+  assert.ok(!messages.some(x=>x.event==="media"));
+  assert.deepEqual(ctx.writes,[]);
+});
+
+test("solo consulta permite el aviso negativo exacto, nunca un registro fingido ni importes añadidos",()=>{
+  const c=make(database(),{writable:false});
+  for (const phrase of ["No se ha registrado nada.","No he guardado nada.",
+    "Esta línea está en pruebas. No se ha registrado nada. Para tramitar la solicitud, contacta con el equipo comercial."]) {
+    assert.ok(c.canPlay(phrase));
+    for (const extra of [" He registrado el pedido."," El precio es de 100 euros."," Te lo envío."," Descuento del 3%."]) {
+      assert.equal(c.canPlay(phrase+extra),false);
+    }
+  }
+  assert.equal(c.canPlay("He guardado el pedido."),false);
+  assert.equal(c.canPlay("Se ha registrado todo."),false);
+});
+
+test("un nombre incompleto se aclara antes de validar y los registros técnicos omiten datos",async()=>{
+  const ctx=database(), events=[], c=make(ctx,{writable:false,log:e=>events.push(e)});
+  await find(c,"BS-400");
+  const out=await c.invoke("identificar_cliente",{...who,nombre:"Ana"},turn());
+  assert.equal(out.estado,"revision");
+  assert.match(out.frase,/nombre completo/);
+  assert.doesNotMatch(JSON.stringify(out),/ANA|LOPEZ|TALLER|@|1000000/i);
+  assert.equal((await c.invoke("identificar_cliente",who,turn(2))).estado,"datos_validados");
+  assert.deepEqual(events,["catalogo_resultados_2","consulta_conflicto_nombre","cliente_validado"]);
+  assert.equal((await confirm(c)).estado,"solo_consulta");
+  assert.deepEqual(ctx.writes,[]);
+});
+for(const [field,change,phrase] of [
+  ["empresa",{empresa:"Taller Incompleto"},/razón social/],
+  ["correo",{email:"otra@example.invalid"},/deletrear el correo/],
+  ["nombre",{apellidos:"López"},/apellidos/]
+]) test("aclara una vez el dato dudoso de "+field+" sin elegir ni crear otra ficha",async()=>{
+  const ctx=database(), c=make(ctx);
+  await ready(c);
+  const changed={...who,...change};
+  const first=await c.invoke("identificar_cliente",changed,turn(2));
+  assert.equal(first.estado,"revision");
+  assert.match(first.frase,phrase);
+  assert.ok(c.canPlay(first.frase));
+  const second=await c.invoke("identificar_cliente",changed,turn(3));
+  assert.equal(second.estado,"revision");
+  assert.match(second.frase,/equipo comercial/);
+  assert.ok(c.canPlay(second.frase));
+  assert.notEqual((await prepare(c)).estado,"pendiente_confirmacion");
+  assert.notEqual((await confirm(c)).estado,"borrador_verificado");
+  assert.deepEqual(ctx.writes,[]);
+});
+test("en voz, las aclaraciones y el cierre en consulta no disparan el mensaje sobre condiciones comerciales",{timeout:5000}, async t=>{
+  const ctx=await setup(t,{...env,LAURA_CRM_DRAFTS:"false"});
+  const {rt,messages}=await ctx.connect();
+  rt.input("Me gustaría pedir una junquilladora.");
+  assert.equal((await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"})).productos.length,2);
+  rt.input("Estos son mis datos.");
+  const out=await rt.tool("identificar_cliente",{...who,nombre:"Ana"});
+  assert.match(rt.sent.at(-1).response.instructions,/nombre completo/);
+  rt.speak(out.frase,"QUJD");
+  await waitFor(()=>messages.some(x=>x.media?.payload==="QUJD"));
+  rt.input("Ana María López Ruiz.");
+  assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados");
+  const count=rt.sent.length;
+  rt.speak("Ya está guardado.","REFORE8=");
+  await waitFor(()=>rt.sent.length>count);
+  assert.match(rt.sent.at(-1).response.instructions,/No se ha registrado nada/);
+  rt.speak("Esta línea está en pruebas. No se ha registrado nada. Para tramitar la solicitud, contacta con el equipo comercial.","T0s=");
+  await waitFor(()=>messages.some(x=>x.media?.payload==="T0s="));
   assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
   assert.deepEqual(ctx.writes,[]);
 });
