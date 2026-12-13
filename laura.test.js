@@ -392,6 +392,169 @@ test("llamada de prueba con BS-400 y tope manual, resumen oído, consentimiento 
 });
 const summary="Para Taller Prueba, dos unidades de tronzadora doble cabezal quinientos, DS quinientos uno. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
 const spokenBS="Para Taller Prueba, una unidad de junquilladora con tope manual, be ese cuatrocientos más eme ka.\n¿Me autorizas a registrar tus datos y el borrador?\r\nDi: «Sí, confirmo».";
+test("pedido completo por voz con datos posteriores: pasa al resumen sin pedir un código ni volver a elegir",{timeout:6000},async t=>{
+  const ctx=await setup(t,trialEnv,{Products:[blade,manual,saw,unavailable]},trialRoute);
+  const line=await ctx.connect();
+  const {rt}=line;
+  rt.input("Quiero un presupuesto de una BS-400 con tope manual.");
+  const matches=await rt.tool("buscar_producto",{nombre:"B S 400 con tope medidor manual",tipo:"maquina"});
+  assert.equal(matches.frase,undefined);
+  assert.deepEqual(matches.productos.map(x=>x.referencia),["BS-400 + MK","BS-400"]);
+  rt.input("Ana María López Ruiz, de Taller Prueba.");
+  rt.input("El teléfono es 600 000 000.");
+  rt.input("Te deletreo el correo.");
+  const result=await rt.tool("identificar_cliente",who);
+  assert.equal(result.estado,"pendiente_confirmacion");
+  assert.deepEqual(result.resumen,[{nombre:manual.Product_Name,referencia:manual.Ref_Proveedor,cantidad:1}]);
+  assert.match(rt.sent.at(-1).response.instructions,/una junquilladora be ese cuatrocientos con tope manual/);
+  assert.doesNotMatch(rt.sent.at(-1).response.instructions,/detalles|opci[oó]n|P[12]|referencia|importe/);
+  rt.speak("Para Taller Prueba, una junquilladora BS-400 con tope manual. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.");
+  await played({...ctx,...line});
+  rt.input("Sí, confirmo.");
+  rt.speak("Vale.");
+  await waitFor(()=>rt.sent.at(-1).response?.instructions?.includes("queda en borrador"));
+  assert.deepEqual(ctx.writes,["Quotes"]);
+  const [quote]=ctx.db.Quotes;
+  assert.equal(quote.Quote_Stage,"Borrador");
+  assert.equal(quote.COMERCIAL_RESPONSABLE,"FRANCISCO JIMENEZ");
+  assert.deepEqual(quote.Quoted_Items.map(i=>[i.Product_Name.id,i.Quantity]),[[manual.id,1]]);
+});
+test("si falta decidir el tope, pregunta en lenguaje normal y conserva el resto del pedido",{timeout:6000},async t=>{
+  for (const [answer,product] of [["Con tope manual",manual],["Sin tope manual",saw]]) {
+    const ctx=await setup(t,trialEnv,{},trialRoute);
+    const {rt}=await ctx.connect();
+    rt.input("¿Me haces un presupuesto de una be ese cuatrocientos?");
+    const r=await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
+    assert.equal(r.frase,"¿Quieres la BS-400 con tope manual o sin él?");
+    assert.ok(rt.sent.at(-1).response.instructions.endsWith(r.frase));
+    rt.input(answer);
+    rt.input("Mis datos.");
+    const result=await rt.tool("identificar_cliente",who);
+    assert.equal(result.resumen[0].referencia,product.Ref_Proveedor);
+    assert.equal(result.resumen[0].cantidad,1);
+    assert.ok(rt.sent.at(-1).response.instructions.includes(product===manual?"con tope manual":"sin tope manual"));
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("presupuesto sin cantidad: pregunta solo por las unidades y descarta la petición de detalles",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt,messages}=await ctx.connect();
+  rt.input("Quiero presupuesto de la BS-400 con tope manual.");
+  await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
+  assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados");
+  rt.speak("Necesito más detalles específicos para la referencia.","REFORE8=");
+  await waitFor(()=>rt.sent.at(-1).response?.instructions?.includes("Cuántas unidades"));
+  assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
+  rt.input("Dos unidades");
+  const r=await rt.tool("preparar_borrador",{lineas:[{opcion:"BS-400 + MK",cantidad:"2"}]});
+  assert.equal(r.resumen[0].cantidad,2);
+  assert.equal(r.resumen[0].referencia,manual.Ref_Proveedor);
+  assert.deepEqual(ctx.writes,[]);
+});
+test("la variante se puede resolver por denominación exacta y la clave es estable aunque cambie el orden",async()=>{
+  const ctx=database(), c=make(ctx);
+  const initial=await find(c,"Junquillera BS‑400 con tope medidor manual");
+  ctx.db.Products.reverse();
+  const again=await find(c,"B.S. 400 + MK");
+  assert.deepEqual(again.productos,[...initial.productos].reverse());
+  await c.invoke("identificar_cliente",who,turn());
+  for (const opcion of ["p2","BS-400 + MK","BS400 con tope manual","JUNQUILLADORA + TOPE MANUAL","con tope manual"]) {
+    const r=await prepare(c,[{opcion,cantidad:1}]);
+    assert.equal(r.resumen?.[0].referencia,manual.Ref_Proveedor,opcion);
+  }
+  for (const opcion of ["BS-400","BS-4000","BS400 con tope digital","P88",ID(6),"MK 400"]) {
+    const r=await prepare(c,[{opcion,cantidad:1}]);
+    assert.equal(r.estado,"precisar",opcion);
+    assert.doesNotMatch(r.frase,/más detalles|más específic|P[12]|código interno/);
+  }
+  assert.deepEqual(ctx.writes,[]);
+});
+test("una búsqueda sin resultados se recupera con el modelo pronunciado y no combina la máquina y el accesorio",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt}=await ctx.connect();
+  rt.input("Quisiera presupuesto para una junquilladora BS 400 con tope manual.");
+  const found=await rt.tool("buscar_producto",{nombre:"Junquilladora de junquillos con tope manual",tipo:"maquina"});
+  assert.equal(found.productos.length,2);
+  assert.equal(ctx.queries.filter(q=>q.module==="Products").length,2);
+  const result=await rt.tool("identificar_cliente",who);
+  assert.equal(result.resumen.length,1);
+  assert.equal(result.resumen[0].referencia,manual.Ref_Proveedor);
+  assert.deepEqual(ctx.writes,[]);
+});
+test("no hay selección automática si la variante falta, la petición se anula o cambia el artículo",{timeout:6000},async t=>{
+  for (const [change,products] of [
+    ["Quería decir la DS-501."],["No quiero el presupuesto."],["¿Con tope manual o sin él?"],
+    ["También quiero un disco."],["Lo quiero digital."],["Estos son mis datos.",[saw,unavailable]]
+  ]) {
+    const ctx=await setup(t,trialEnv,products?{Products:products}:{},trialRoute);
+    const {rt}=await ctx.connect();
+    rt.input("Necesito presupuesto para una BS-400 con tope manual.");
+    await rt.tool("buscar_producto",{nombre:"BS400",tipo:"maquina"});
+    rt.input(change);
+    assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados",change);
+    rt.input("Sí, confirmo.");
+    assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("una rectificación de cantidad o variante prevalece sobre la elección inicial",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt}=await ctx.connect();
+  rt.input("Un presupuesto de una BS-400 con tope manual");
+  await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
+  rt.input("Mejor dos unidades sin tope manual.");
+  const proposal=await rt.tool("identificar_cliente",who);
+  assert.deepEqual(proposal.resumen,[{nombre:saw.Product_Name,referencia:saw.Ref_Proveedor,cantidad:2}]);
+  assert.match(rt.sent.at(-1).response.instructions,/dos junquilladoras be ese cuatrocientos sin tope manual/);
+  assert.deepEqual(ctx.writes,[]);
+});
+test("el resumen corto exige las cantidades, el modelo, la variante y la pregunta de autorización",async()=>{
+  const ctx=database(), c=make(ctx);
+  await find(c,"BS-400");
+  await c.invoke("identificar_cliente",who,turn());
+  await prepare(c,[{opcion:"P2",cantidad:1}]);
+  const exact=c.spokenSummary(1);
+  assert.ok(c.matchesSummary(1,exact));
+  for(const other of [exact.replace("con tope manual","sin tope manual"),exact.replace("con tope manual",""),
+      exact.replace("cuatrocientos","quinientos"),exact.replace("una junquilladora","dos junquilladoras"),
+      exact.split("¿")[0],exact.replace("Taller Prueba","Otro"),exact+" Son cien euros."]) {
+    assert.ok(!c.matchesSummary(1,other));
+  }
+  assert.deepEqual(ctx.writes,[]);
+});
+test("sin una elección clara no se toma la primera ficha ni se repite indefinidamente la pregunta",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt}=await ctx.connect();
+  rt.input("Quiero un presupuesto de una BS-400");
+  const options=await rt.tool("buscar_producto",{nombre:"BS400",tipo:"maquina"});
+  assert.match(options.frase,/con tope manual o sin/);
+  rt.input("No estoy seguro.");
+  await rt.tool("identificar_cliente",who);
+  const result=await rt.tool("preparar_borrador",{lineas:[{opcion:"P1",cantidad:1}]});
+  assert.equal(result.estado,"precisar");
+  assert.match(result.frase,/revisión comercial/);
+  assert.deepEqual(ctx.writes,[]);
+});
+test("una búsqueda fallida da una pregunta concreta sin exponer códigos, fichas ni importes",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt}=await ctx.connect();
+  rt.input("Una máquina modelo ZZ nueve nueve nueve");
+  const result=await rt.tool("buscar_producto",{nombre:"ZZ999",tipo:"maquina"});
+  assert.equal(result.estado,"sin_coincidencia");
+  assert.match(rt.sent.at(-1).response.instructions,/letras y los números del modelo/);
+  assert.doesNotMatch(rt.sent.at(-1).response.instructions,/999|más detalles|más específic|P[12]/);
+  assert.deepEqual(ctx.writes,[]);
+});
+test("la selección por voz también exige que se oiga el resumen completo antes del consentimiento",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const {rt}=await ctx.connect();
+  rt.input("Quiero presupuesto de una BS cuatrocientos con tope manual");
+  await rt.tool("buscar_producto",{nombre:"BS400",tipo:"maquina"});
+  assert.equal((await rt.tool("identificar_cliente",who)).estado,"pendiente_confirmacion");
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.deepEqual(ctx.writes,[]);
+});
 async function bsTrial(t,initial={},customer=who) {
   const ctx=await setup(t,trialEnv,initial,trialRoute);
   const line=await ctx.connect();
@@ -401,7 +564,7 @@ async function bsTrial(t,initial={},customer=who) {
   assert.deepEqual(matches.productos.map(p=>p.referencia),["BS-400","BS-400 + MK"]);
   assert.equal((await rt.tool("identificar_cliente",customer)).estado,"datos_validados");
   assert.equal((await rt.tool("preparar_borrador",{lineas:[{opcion:"P2",cantidad:1}]})).estado,"pendiente_confirmacion");
-  assert.match(rt.sent.at(-1).response.instructions,/junquilladora con tope manual, be ese cuatrocientos más eme ka/);
+  assert.match(rt.sent.at(-1).response.instructions,/una junquilladora be ese cuatrocientos con tope manual/);
   return {...line,...ctx};
 }
 async function played(line) {
