@@ -337,7 +337,8 @@ test("la prueba concede borradores únicamente al par de números del POST firma
   assert.deepEqual(reader.rt.sent[0].session.tools.map(x=>x.name),["buscar_producto","identificar_cliente"]);
   const authorized=await ctx.connect();
   assert.equal(authorized.rt.sent[0].session.tools.length,4);
-  assert.deepEqual(authorized.rt.sent[0].session.tools[1].parameters.required,["nombre","empresa","email"]);
+  assert.deepEqual(authorized.rt.sent[0].session.tools[1].parameters.required,["nombre","empresa"]);
+  assert.deepEqual(Object.keys(authorized.rt.sent[0].session.tools[1].parameters.properties),["nombre","empresa"]);
   assert.deepEqual(reader.rt.sent[0].session.tools[1].parameters.required,["empresa","nombre","apellidos","email","telefono"]);
   assert.ok(authorized.rt.sent[0].session.audio.input.transcription);
   assert.doesNotMatch(JSON.stringify(authorized.rt.sent),/34600000000|34951000000/);
@@ -637,7 +638,8 @@ test("el móvil del piloto no basta con otro nombre, correo duplicado o empresa 
   for (const [customer,contacts] of [
     [{...shortName,nombre:"Otra"}],
     [{...shortName,nombre:"Anabel"}],
-    [{...shortName,email:"otra@example.invalid"}],
+    [shortName,[{...mobileContact,Email:null}]],
+    [shortName,[{...mobileContact,Email:"sin-arroba"}]],
     [{...shortName,empresa:"Talleres Diferentes SL"}],
     [shortName,[mobileContact,{...mobileContact,id:ID(30)}]],
     [shortName,[mobileContact,{...mobileContact,id:ID(30),Email:"otra@example.invalid"}]],
@@ -662,15 +664,14 @@ test("si cambia el móvil antes de confirmar se cancela la excepción y no hay e
   assert.equal((await line.rt.tool("guardar_borrador",{confirmado:true})).estado,"revision");
   assert.deepEqual(line.writes,[]);
 });
-const pilotData={nombre:"Ana",empresa:who.empresa,email:who.email};
-test("un pedido por voz llega al borrador usando únicamente nombre de pila, empresa y correo",{timeout:5000},async t=>{
+const pilotData={nombre:"Ana",empresa:who.empresa};
+test("un pedido por voz llega al borrador usando solo nombre de pila y empresa",{timeout:5000},async t=>{
   const ctx=await setup(t,trialEnv,{},trialRoute);
   const line=await ctx.connect();
   const {rt}=line;
   rt.input("Me gustaría un presupuesto de una BS-400 con tope manual");
   await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
-  rt.input("Soy Ana María López Ruis, Taller Prueba.");
-  rt.input("Mi correo es ana arroba example punto invalid.");
+  rt.input("Soy Ana, de Taller Prueba.");
   const result=await rt.tool("identificar_cliente",pilotData);
   assert.equal(result.estado,"pendiente_confirmacion");
   assert.match(rt.sent.at(-1).response.instructions,/cuatrocientos con tope manual/);
@@ -684,7 +685,53 @@ test("un pedido por voz llega al borrador usando únicamente nombre de pila, emp
   assert.equal(ctx.db.Quotes[0].Contact_Name.id,person.id);
   assert.equal(ctx.db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
   assert.deepEqual(ctx.db.Contacts,[person]);
+  const lookups=ctx.queries.filter(q=>q.module==="Contacts");
+  assert.deepEqual(lookups.map(q=>q.criteria.startsWith("(Mobile:equals:600000000)")),[true,false,true,false]);
   assert.doesNotMatch(JSON.stringify(rt.sent),/600 00|600000000|@example|LOPEZ RUIZ|Unit_Price|List_Price/i);
+});
+test("el correo reconocido por voz no interviene en la búsqueda ni puede desviar el pedido a otra ficha",{timeout:5000},async t=>{
+  const other={...person,id:ID(30),Email:"otra@example.invalid",Mobile:"611111111"};
+  const ctx=await setup(t,trialEnv,{Contacts:[person,other]},trialRoute);
+  const {rt}=await ctx.connect();
+  for (const email of ["ana arroba example punto invalid",other.Email,"",undefined]) {
+    const r=await rt.tool("identificar_cliente",{...pilotData,email});
+    assert.equal(r.estado,"datos_validados");
+  }
+  assert.equal(ctx.queries.filter(q=>q.criteria.includes("Email:equals:"+person.Email)).length,4);
+  assert.ok(!ctx.queries.some(q=>q.criteria.includes("arroba")||q.criteria.includes(other.Email)));
+  assert.deepEqual(ctx.writes,[]);
+});
+test("el móvil de origen y el identificador de empresa mandan aunque el cliente diga una marca homófona",{timeout:5000},async t=>{
+  const legal={...account,Account_Name:"VENTYTEC SOLUCIONES, S.L."};
+  const caller={...person,Account_Name:{id:legal.id,name:legal.Account_Name}};
+  const ctx=await setup(t,trialEnv,{Accounts:[legal],Contacts:[caller]},trialRoute);
+  const {rt}=await ctx.connect();
+  for (const empresa of ["Ventytec Soluciones","Ventitec Soluciones SL","Venti Tec Soluciones"]) {
+    assert.equal((await rt.tool("identificar_cliente",{...pilotData,empresa})).estado,"datos_validados");
+  }
+  assert.equal((await rt.tool("identificar_cliente",{...pilotData,empresa:"Ventitec Aluminio"})).estado,"revision");
+  assert.deepEqual(ctx.writes,[]);
+});
+test("no hay alternativa por correo cuando el origen no identifica exactamente una ficha",{timeout:6000},async t=>{
+  for (const contacts of [[],[{...person,Mobile:null}],[{...person,Mobile:"611111111"}],
+    [person,{...person,id:ID(88),Mobile:"+34 600 000 000",Email:"otra@example.invalid"}]]) {
+    const ctx=await setup(t,trialEnv,{Contacts:contacts},trialRoute);
+    const {rt}=await ctx.connect();
+    const r=await rt.tool("identificar_cliente",{...who,signedLookup:"inventado",From:who.telefono});
+    assert.equal(r.estado,"revision");
+    assert.doesNotMatch(r.frase,/correo|equipo comercial|deletre|@/i);
+    assert.equal(ctx.queries.length,1);
+    assert.equal(ctx.queries[0].criteria,"(Mobile:equals:600000000)");
+    assert.deepEqual(ctx.writes,[]);
+  }
+});
+test("la verificación no permite sustituir empresa o contacto entre la consulta por móvil y la de correo",{timeout:5000},async t=>{
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const search=ctx.crm.search;
+  ctx.crm.search=async(m,c,f)=>m==="Contacts"&&c.includes("Email:equals")?[{...person,id:ID(33)}]:search(m,c,f);
+  const {rt}=await ctx.connect();
+  assert.equal((await rt.tool("identificar_cliente",pilotData)).estado,"revision");
+  assert.deepEqual(ctx.writes,[]);
 });
 test("el piloto usa solo el primer nombre aunque lleguen apellidos mal transcritos",{timeout:5000},async t=>{
   const ctx=await setup(t,trialEnv,{},trialRoute);
@@ -710,12 +757,13 @@ test("si el nombre no coincide solo pide el de pila y admite una corrección",{t
 test("la prueba descarta una petición de deletreo de apellidos antes de enviar audio",{timeout:5000},async t=>{
   const ctx=await setup(t,trialEnv,{},trialRoute);
   const {rt,messages}=await ctx.connect();
-  for (const phrase of ["¿Me deletreas los apellidos?","Dime tu nombre completo","Dime tu teléfono","¿Me lo dices letra por letra?"]) {
+  for (const phrase of ["¿Me deletreas los apellidos?","Dime tu nombre completo","Dime tu teléfono","¿Me lo dices letra por letra?",
+      "¿Cuál es tu correo electrónico?","¿Me repites el email?","¿Me puedes decir tu e-mail?","¿Me lo deletreas?"]) {
     rt.input("Ana");
     const n=rt.sent.length;
     rt.speak(phrase,"REFORE8=");
     await waitFor(()=>rt.sent.length>n);
-    assert.match(rt.sent.at(-1).response.instructions,/nombre de pila, empresa y correo/);
+    assert.match(rt.sent.at(-1).response.instructions,/nombre de pila y empresa/);
   }
   assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
   assert.deepEqual(ctx.writes,[]);
@@ -736,7 +784,7 @@ test("no se admite un contacto alternativo ni una empresa ambigua al confirmar",
 });
 test("no basta con dictar el móvil o inyectar una clave en el piloto sin firma",async()=>{
   const ctx=database(), c=make(ctx,{existingOnly:true});
-  const result=await c.invoke("identificar_cliente",{...who,trialCallerKey:createHash("sha256").update("600000000").digest("hex")},turn());
+  const result=await c.invoke("identificar_cliente",{...who,signedLookup:"simulado",trialCallerKey:createHash("sha256").update("600000000").digest("hex")},turn());
   assert.equal(result.estado,"revision");
   assert.equal(ctx.queries.length,0);
   assert.deepEqual(ctx.writes,[]);
