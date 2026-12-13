@@ -391,6 +391,109 @@ test("llamada de prueba con BS-400 y tope manual, resumen oído, consentimiento 
   assert.doesNotMatch(JSON.stringify(rt.sent),/1234\.56|List_Price|Unit_Price/);
 });
 const summary="Para Taller Prueba, dos unidades de tronzadora doble cabezal quinientos, DS quinientos uno. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
+const spokenBS="Para Taller Prueba, una unidad de junquilladora con tope manual, be ese cuatrocientos más eme ka.\n¿Me autorizas a registrar tus datos y el borrador?\r\nDi: «Sí, confirmo».";
+async function bsTrial(t) {
+  const ctx=await setup(t,trialEnv,{},trialRoute);
+  const line=await ctx.connect();
+  const {rt}=line;
+  rt.input("Una BS cuatrocientos con tope manual.");
+  const matches=await rt.tool("buscar_producto",{nombre:"Junquilladora BS-400 con tope manual",tipo:"maquina"});
+  assert.deepEqual(matches.productos.map(p=>p.referencia),["BS-400","BS-400 + MK"]);
+  assert.equal((await rt.tool("identificar_cliente",who)).estado,"datos_validados");
+  assert.equal((await rt.tool("preparar_borrador",{lineas:[{opcion:"P2",cantidad:1}]})).estado,"pendiente_confirmacion");
+  assert.match(rt.sent.at(-1).response.instructions,/junquilladora con tope manual, be ese cuatrocientos más eme ka/);
+  return {...line,...ctx};
+}
+async function played(line) {
+  const mark=await waitFor(()=>line.messages.find(x=>x.event==="mark"));
+  line.send(mark);
+  line.send({event:"media",media:{payload:"AAAR"}});
+  await waitFor(()=>line.rt.sent.some(x=>x.audio==="AAAR"));
+  assert.deepEqual(line.writes,[]);
+}
+test("resumen hablado con saltos de línea, marca y sí literal permiten un único borrador verificado",{timeout:5000}, async t=>{
+  const line=await bsTrial(t);
+  const {rt,db,writes}=line;
+  rt.speak(spokenBS);
+  await played(line);
+  rt.input("¡Sí, confirmo!");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(writes,["Quotes"]);
+  assert.equal(db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
+  assert.equal(db.Quotes[0].Quoted_Items[0].Quantity,1);
+});
+test("un sí confirmado con respuesta solo de voz pasa por Zoho antes de anunciar éxito y no se duplica",{timeout:5000}, async t=>{
+  const line=await bsTrial(t);
+  const {rt,writes,messages}=line;
+  rt.speak(spokenBS.replace("una unidad","1 unidad").replace("be ese cuatrocientos más eme ka","BS-400 + MK"));
+  await played(line);
+  rt.input("Sí, confirmo.");
+  rt.speak("Ya está todo guardado.","REFORE8=");
+  await waitFor(()=>rt.sent.at(-1).response?.instructions?.includes("queda en borrador"));
+  assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(writes,["Quotes"]);
+});
+test("sin petición de herramienta una respuesta imprecisa no permite registrar nada",{timeout:5000},async t=>{
+  const line=await bsTrial(t);
+  const {rt,messages,writes}=line;
+  rt.speak(spokenBS);
+  await played(line);
+  rt.input("Confirmo.");
+  rt.speak("¿Me lo puedes repetir?","T0s=");
+  await waitFor(()=>messages.some(x=>x.media?.payload==="T0s="));
+  assert.deepEqual(writes,[]);
+});
+test("si falla la escritura, una respuesta vocal de éxito se descarta y no se reintenta",{timeout:5000},async t=>{
+  const line=await bsTrial(t);
+  const {rt,crm,writes,messages}=line;
+  rt.speak(spokenBS);
+  await played(line);
+  let attempts=0;
+  crm.insert=async()=>{attempts++;throw Error("http_403")};
+  rt.input("Sí, confirmo.");
+  rt.speak("El pedido se ha registrado.","REFORE8=");
+  await waitFor(()=>rt.sent.at(-1).response?.instructions?.includes("No puedo confirmar el registro"));
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"revision");
+  assert.equal(attempts,1);
+  assert.ok(!messages.some(x=>x.media?.payload==="REFORE8="));
+  assert.deepEqual(writes,[]);
+});
+test("una corrección hablada invalida el resumen, aunque el siguiente turno sea afirmativo",{timeout:5000},async t=>{
+  const line=await bsTrial(t);
+  const {rt,messages,writes}=line;
+  rt.speak(spokenBS);
+  await played(line);
+  rt.input("Sí, confirmo, pero cambia a dos unidades.");
+  rt.speak("¿Revisamos la cantidad?","T0s=");
+  await waitFor(()=>messages.some(x=>x.media?.payload==="T0s="));
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.deepEqual(writes,[]);
+});
+test("segunda lectura fallida informa de que no se registró y nunca permite guardar",{timeout:5000},async t=>{
+  const {rt,writes,messages}=await bsTrial(t);
+  for (const transcript of [spokenBS.replace("con tope manual","sin tope manual"),spokenBS.replace("más eme ka","")]) {
+    const n=rt.sent.length;
+    rt.speak(transcript,"REFORE8=");
+    await waitFor(()=>rt.sent.length>n);
+  }
+  assert.match(rt.sent.at(-1).response.instructions,/sigue sin registrar/);
+  assert.ok(!messages.some(x=>x.event==="mark"||x.event==="media"));
+  rt.input("Sí, confirmo");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.deepEqual(writes,[]);
+});
+test("no se admite un importe entre líneas ni una frase de consentimiento omitida",{timeout:5000}, async t=>{
+  const {rt,messages,writes}=await bsTrial(t);
+  for(const transcript of [spokenBS.replace("\n","\nSon 500 euros.\n"),spokenBS.split("\n")[0]]) {
+    const n=rt.sent.length;
+    rt.speak(transcript,"REFORE8=");
+    await waitFor(()=>rt.sent.length>n);
+  }
+  assert.ok(!messages.some(x=>x.event==="mark"||x.event==="media"));
+  assert.deepEqual(writes,[]);
+});
 async function prepareCall(ctx){
   const line=await ctx.connect(),{rt,messages}=line;
   const session=rt.sent[0].session;
