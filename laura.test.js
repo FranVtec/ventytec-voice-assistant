@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { once, EventEmitter } from "node:events";
 import { createHash, createHmac } from "node:crypto";
 import WebSocket from "ws";
-import { buildApp, makeCRM, newCall, makeWriter, identify } from "./server.js";
+import { buildApp, makeCRM, newCall, makeWriter, identify, voiceCheckEnabled } from "./server.js";
 
-// Fixtures only. HTTP and WebSocket traffic stays on loopback.
+// Las pruebas ordinarias usan datos ficticios y conexiones de bucle local.
 const ID = n => String(100000000000000000n + BigInt(n));
 const sid = "CA" + "a".repeat(32);
 const env = {OPENAI_API_KEY:"fake",LAURA_CRM_DRAFTS:"true",ZOHO_OWNER_ID:ID(9),
@@ -232,18 +232,24 @@ class FakeRealtime extends EventEmitter {
   readyState=1;
   sent=[];
   index=0;
-  send(s){this.sent.push(JSON.parse(s));}
+  send(s){
+    const packet=JSON.parse(s);
+    this.sent.push(packet);
+    if(packet.type==="response.create") this.nextMetadata=packet.response.metadata;
+  }
   close(){this.readyState=3; this.emit("close");}
   event(type,data={}){this.emit("message",Buffer.from(JSON.stringify({type,...data})));}
   input(transcript) {
+    this.nextMetadata=undefined;
     const item_id="in_"+(++this.index);
     this.event("input_audio_buffer.speech_started",{item_id});
     this.event("input_audio_buffer.committed",{item_id});
     this.event("conversation.item.input_audio_transcription.completed",{item_id,transcript});
   }
-  response(output,audio,status="completed") {
+  response(output,audio,status="completed",metadata=this.nextMetadata) {
+    if(metadata===this.nextMetadata) this.nextMetadata=undefined;
     const id="r_"+(++this.index);
-    this.event("response.created",{response:{id}});
+    this.event("response.created",{response:{id,metadata}});
     if(audio) this.event("response.output_audio.delta",{response_id:id,delta:audio});
     this.event("response.done",{response:{id,output,status}});
   }
@@ -264,9 +270,9 @@ async function waitFor(fn){
   }
   assert.fail("Tiempo de espera agotado");
 }
-async function setup(t,config=env,initial={},route={From:"+34000000000"}) {
+async function setup(t,config=env,initial={},route={From:"+34000000000"},checkedReading) {
   const ctx=database(initial), sockets=[], clients=[];
-  const app=await buildApp({env:config,logger:false,crm:ctx.crm,makeSocket:()=>{
+  const app=await buildApp({env:config,logger:false,crm:ctx.crm,checkedReading,makeSocket:()=>{
     const rt=new FakeRealtime();
     sockets.push(rt);
     setImmediate(()=>{rt.emit("open");rt.event("session.updated");});
@@ -665,6 +671,94 @@ test("si cambia el móvil antes de confirmar se cancela la excepción y no hay e
   assert.deepEqual(line.writes,[]);
 });
 const pilotData={nombre:"Ana",empresa:who.empresa};
+const pilotReading="Para Ventitec Soluciones, una junquilladora B ese 400 con tope manual.\n¿Me autorizas a guardar tus datos y el borrador? Di «sí, confirmo».";
+async function pilotSummary(t,checkedReading) {
+  const legal={...account,Account_Name:"VENTYTEC SOLUCIONES, S.L."};
+  const caller={...person,Account_Name:{id:legal.id,name:legal.Account_Name}};
+  const ctx=await setup(t,trialEnv,{Accounts:[legal],Contacts:[caller],
+    Products:[{...saw,Product_Code:null},unavailable,{...manual,Product_Code:null}]},trialRoute,checkedReading);
+  const line=await ctx.connect();
+  const {rt}=line;
+  rt.input("Quiero un presupuesto de una BS cuatrocientos con tope manual.");
+  await rt.tool("buscar_producto",{nombre:"BS-400",tipo:"maquina"});
+  rt.input("Soy Ana de Ventytec Soluciones.");
+  const result=await rt.tool("identificar_cliente",{nombre:"Ana",empresa:"Ventytec Soluciones"});
+  assert.equal(result.estado,"pendiente_confirmacion");
+  return {...ctx,...line};
+}
+test("lectura aislada de la BS-400, segundo intento y confirmación de un solo borrador",async t=>{
+  const line=await pilotSummary(t);
+  const {rt,messages,writes,db}=line;
+  const first=rt.sent.at(-1).response;
+  assert.equal(first.conversation,"none");
+  assert.deepEqual(first.tools,[]);
+  assert.equal(first.tool_choice,"none");
+  assert.equal(first.input.length,1);
+  assert.doesNotMatch(JSON.stringify(first),/Ana|@|Unit_Price|P2|guardar_borrador/);
+  rt.speak("Todos los datos son correctos. ¿Confirmas?","REFORE8=");
+  const retry=await waitFor(()=>rt.sent.at(-1).response!==first && rt.sent.at(-1).response);
+  assert.notEqual(first.metadata.lectura,retry.metadata.lectura);
+  assert.notEqual(first.instructions,retry.instructions);
+  assert.equal(retry.conversation,"none");
+  rt.response([{type:"message",content:[{type:"output_audio",transcript:pilotReading}]}],"T0s=");
+  await played(line);
+  assert.deepEqual(messages.filter(m=>m.event==="media").map(m=>m.media.payload),["T0s="]);
+  rt.input("Sí, confirmo.");
+  for(let n=0;n<3;n++) assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(writes,["Quotes"]);
+  const [q]=db.Quotes;
+  assert.equal(q.Quote_Stage,"Borrador");
+  assert.equal(q.COMERCIAL_RESPONSABLE,"FRANCISCO JIMENEZ");
+  assert.equal(q.Quoted_Items[0].Product_Name.id,manual.id);
+  assert.equal(q.Quoted_Items[0].Quantity,1);
+});
+test("una lectura antigua, incluso con las palabras correctas, jamás valida un pedido nuevo",async t=>{
+  const line=await pilotSummary(t);
+  const {rt,writes,messages}=line;
+  const request=rt.sent.at(-1);
+  rt.event("error",{error:{event_id:request.event_id}});
+  const retry=rt.sent.at(-1);
+  assert.notEqual(request.event_id,retry.event_id);
+  rt.response([{type:"message",content:[{type:"output_audio",transcript:pilotReading}]}],"REFORE8=","completed",request.response.metadata);
+  rt.speak(pilotReading.replace("con tope","sin tope"));
+  await waitFor(()=>rt.sent.at(-1).response?.instructions?.includes("sigue sin registrar"));
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.ok(!messages.some(m=>["mark","media"].includes(m.event)));
+  assert.deepEqual(writes,[]);
+});
+for(const name of ["identificar_cliente","preparar_borrador"]) test("el sí literal tras la marca conserva el pedido si el modelo repite "+name,async t=>{
+  const line=await pilotSummary(t);
+  const {rt,writes,db}=line;
+  rt.speak(pilotReading);
+  await played(line);
+  rt.input("¡Sí, confirmo!");
+  assert.equal((await rt.tool(name,name==="identificar_cliente"?{nombre:"Ana",empresa:"Ventytec Soluciones"}:
+    {lineas:[{opcion:"P2",cantidad:1}]})).estado,"borrador_verificado");
+  assert.deepEqual(writes,["Quotes"]);
+  assert.equal(db.Quotes[0].Quoted_Items[0].Product_Name.id,manual.id);
+});
+test("el cambio de variante después de la lectura anula el permiso aunque se vuelva a preparar",async t=>{
+  const line=await pilotSummary(t);
+  const {rt,writes}=line;
+  rt.speak(pilotReading);
+  await played(line);
+  rt.input("Sí, confirmo, pero sin tope manual.");
+  assert.notEqual((await rt.tool("preparar_borrador",{lineas:[{opcion:"P1",cantidad:1}]})).estado,"borrador_verificado");
+  assert.deepEqual(writes,[]);
+});
+test("no se acepta una autorización omitida, negada o a la que se añaden otras gestiones",async t=>{
+  const {rt,writes,messages}=await pilotSummary(t);
+  const n=rt.sent.length;
+  rt.speak(pilotReading.replace("guardar tus datos","no guardar tus datos"));
+  await waitFor(()=>rt.sent.length>n);
+  rt.speak(pilotReading.replace("y el borrador","y enviar el borrador"));
+  await waitFor(()=>rt.sent.at(-1).response?.instructions?.includes("sigue sin registrar"));
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"sin_confirmar");
+  assert.ok(!messages.some(m=>["mark","media"].includes(m.event)));
+  assert.deepEqual(writes,[]);
+});
 test("un pedido por voz llega al borrador usando solo nombre de pila y empresa",{timeout:5000},async t=>{
   const ctx=await setup(t,trialEnv,{},trialRoute);
   const line=await ctx.connect();
@@ -1093,4 +1187,83 @@ test("contrato REST simulado de una llamada con cliente nuevo, lecturas posterio
   assert.equal((await confirm(c)).estado,"borrador_verificado");
   assert.deepEqual(ctx.writes,["Accounts","Contacts","Quotes"]);
   assert.deepEqual(routeLog.at(-1),["Quotes",ctx.db.Quotes[0].id,"GET"]);
+});
+
+test("una lectura ya verificada exige el mismo pedido, autorización y reproducción completa",async t=>{
+  const script="Para Ventytec Soluciones, una junquilladora be ese cuatrocientos con tope manual. ¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
+  const audio={script,transcript:pilotReading.replace("\n"," "),chunks:["QUJD","T0s="]};
+  const line=await pilotSummary(t,audio);
+  await played(line);
+  assert.deepEqual(line.messages.filter(m=>m.event==="media").map(m=>m.media.payload),audio.chunks);
+  line.rt.input("Sí, confirmo.");
+  assert.equal((await line.rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(line.writes,["Quotes"]);
+  for(const other of [{...audio,script:script.replace("con tope","sin tope")},
+      {...audio,transcript:audio.transcript.replace("con tope","sin tope")},{...audio,transcript:audio.transcript+" Son cien euros."}]) {
+    const {rt,messages,writes}=await pilotSummary(t,other);
+    assert.ok(rt.sent.at(-1).response.metadata.lectura);
+    assert.ok(!messages.some(m=>["mark","media"].includes(m.event)));
+    assert.deepEqual(writes,[]);
+  }
+});
+test("la prueba opcional de voz está desactivada salvo autorización para esa revisión de pruebas",()=>{
+  const config={...trialEnv,RENDER_SERVICE_NAME:"ventytec-laura-pruebas",RENDER_GIT_COMMIT:"f".repeat(40)};
+  assert.equal(voiceCheckEnabled(config),false);
+  config.LAURA_VERIFICAR_VOZ_SHA=config.RENDER_GIT_COMMIT;
+  assert.equal(voiceCheckEnabled(config),true);
+  assert.equal(voiceCheckEnabled({...config,RENDER_GIT_COMMIT:"a".repeat(40)}),false);
+  assert.equal(voiceCheckEnabled({...config,RENDER_SERVICE_NAME:"otra"}),false);
+  assert.equal(voiceCheckEnabled({...config,LAURA_CRM_DRAFTS:"true"}),false);
+});
+
+// Prueba opcional de la voz de Laura durante la compilación. Solo la lectura
+// del guion fijo usa OpenAI. El teléfono y el CRM siguen siendo simulados.
+if (voiceCheckEnabled(process.env)) test("comprobar la voz de la versión autorizada",{timeout:35000},async t=>{
+  const {writeFile}=await import("node:fs/promises");
+  const {OPENAI_API_KEY,OPENAI_REALTIME_MODEL,RENDER_GIT_COMMIT:commit}=process.env;
+  assert.ok(OPENAI_API_KEY);
+  const line=await pilotSummary(t);
+  const {rt}=line;
+  const first=rt.sent.at(-1);
+  const script=first.response.instructions.split("\n").at(-1);
+  assert.match(script,/^Para Ventytec Soluciones, una junquilladora be ese cuatrocientos con tope manual\./);
+  const socket=new WebSocket("wss://api.openai.com/v1/realtime?model="+encodeURIComponent(OPENAI_REALTIME_MODEL||"gpt-realtime"),
+    {headers:{Authorization:"Bearer "+OPENAI_API_KEY},handshakeTimeout:8000});
+  t.after(()=>socket.terminate());
+  const send=message=>socket.send(JSON.stringify(message));
+  const audio=await new Promise((resolve,reject)=>{
+    const failed=()=>reject(Error("No se pudo verificar la locución de prueba"));
+    socket.on("error",failed);
+    socket.on("close",failed);
+    socket.on("open",()=>send({type:"session.update",session:{type:"realtime",audio:{output:rt.sent[0].session.audio.output}}}));
+    let request=first, chunks=[], id;
+    socket.on("message",async raw=>{
+      try {
+        const e=JSON.parse(raw.toString());
+        if(e.type==="error") return failed();
+        if(e.type==="session.updated") send(first);
+        if(e.type==="response.created"){
+          if(e.response.metadata?.lectura!==request.event_id) return failed();
+          id=e.response.id;
+        }
+        if(e.type==="response.output_audio.delta" && e.response_id===id) chunks.push(e.delta);
+        if(e.type==="response.done" && id && e.response.id===id){
+          const transcript=e.response.output.flatMap(o=>o.content||[]).map(p=>p.transcript).join(" ").replace(/\s+/g," ").trim();
+          rt.response(e.response.output,chunks[0],e.response.status,e.response.metadata);
+          await waitFor(()=>line.messages.some(m=>m.event==="mark") || rt.sent.at(-1)!==request);
+          if(line.messages.some(m=>m.event==="mark") && chunks.length && transcript) return resolve({commit,script,transcript,chunks});
+          if(request!==first || !rt.sent.at(-1).response?.metadata?.lectura) return failed();
+          request=rt.sent.at(-1);chunks=[];id=undefined;
+          send(request);
+        }
+      } catch { failed(); }
+    });
+  });
+  socket.close();
+  await played(line);
+  rt.input("Sí, confirmo.");
+  assert.equal((await rt.tool("guardar_borrador",{confirmado:true})).estado,"borrador_verificado");
+  assert.deepEqual(line.writes,["Quotes"]);
+  await writeFile(new URL("./.lectura.json",import.meta.url),JSON.stringify(audio),{mode:0o600});
+  console.log(JSON.stringify({event:"voz_previa_verificada"}));
 });

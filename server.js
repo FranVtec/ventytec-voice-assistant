@@ -4,6 +4,7 @@ import websocket from "@fastify/websocket";
 import WebSocket from "ws";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { readFile } from "node:fs/promises";
 
 const STAGE = "Borrador";
 const COMMERCIAL = "FRANCISCO JIMENEZ";
@@ -95,21 +96,40 @@ function oral(text) {
     .replace(/^para vent[iy]\s*tec soluciones\b/,"para ventytec soluciones")
     .replace(/\bjunquilladora con tope manual\b/g,"junquilladora mas tope manual")
     .replace(/\bb\.\s*s\./g,"bs").replace(/\bm\.\s*k\./g,"mk")
-    .replace(/\bde ese\b/g,"ds").replace(/\bbe ese\b/g,"bs").replace(/\bel[e] ese\b/g,"ls")
+    .replace(/\bde ese\b/g,"ds").replace(/\b(?:be|b)[ .-]+(?:ese|s)\b/g,"bs").replace(/\bel[e] ese\b/g,"ls")
     .replace(/\beme (?:ka|k)\b/g,"mk")
     .replace(/\bde (?:uve doble|doble uve)\b/g,"dw").replace(/\bmas\b|\+/g," ")
     .replace(/\b1 unidad\b/g,"uno unidad")
     .replace(/\d+/g, n=>spokenNumber(Number(n))));
 }
 const confirmationQuestion = "¿Autorizas registrar tus datos y el borrador? Di sí, confirmo.";
-const alternateQuestion = "¿Me autorizas a registrar tus datos y el borrador? Di sí, confirmo.";
+const alternateQuestion = "¿Me autorizas a registrar tus datos y el borrador? Di «sí, confirmo».";
+// Lista cerrada de lecturas equivalentes. Toda la frase debe coincidir y
+// deben oírse tanto la autorización para registrar como la respuesta pedida.
+const consentEndings = new Set([
+  "¿Autorizas registrar", "¿Me autorizas a registrar", "¿Autorizas que registre",
+  "¿Me autorizas a guardar", "¿Autorizas guardar", "¿Autorizas que guarde"
+].flatMap(start => ["Di", "Por favor, di", "Responde"].map(verb =>
+  oral(start + " tus datos y el borrador? " + verb + " sí, confirmo."))));
+function checkReading(plan, text) {
+  const heard = oral(text);
+  const forms = [summaryText(plan),simpleBsSummary(plan)].filter(Boolean);
+  for (const form of forms) {
+    const order = oral(form.slice(0,-confirmationQuestion.length));
+    if (heard.startsWith(order))
+      return consentEndings.has(heard.slice(order.length)) ? null : "autorizacion";
+  }
+  return heard.startsWith(oral("Para "+nameBase(plan.who.empresa))) ? "pedido" : "inicio";
+}
 function simpleBsSummary(plan) {
   const [line] = plan.lines;
   const type = plan.lines.length===1 && bsType(line);
   if (!type) return "";
   const units = line.cantidad===1 ? "una junquilladora" : spokenNumber(line.cantidad)+" junquilladoras";
   const variant = type==="manual" ? "con tope manual" : "sin tope manual";
-  return "Para "+nameBase(plan.who.empresa)+", "+units+" be ese cuatrocientos "+variant+". "+confirmationQuestion;
+  const company = nameBase(plan.who.empresa);
+  const brand = plan.pilotLookup && /^vent[iy]\s*tec soluciones$/i.test(company) ? "Ventytec Soluciones" : company;
+  return "Para "+brand+", "+units+" be ese cuatrocientos "+variant+". "+confirmationQuestion;
 }
 function summaryText(plan,spoken=false) {
   const short = spoken && simpleBsSummary(plan);
@@ -572,7 +592,7 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, signed
     log("resumen_preparado");
     return { estado:"pendiente_confirmacion",
       resumen:lines.map(({nombre,referencia,cantidad})=>({nombre,referencia,cantidad})),
-      mensaje:"Lee el resumen indicado y espera la confirmación. Todavía no se ha guardado." };
+      mensaje:"El servidor se encarga de leer el resumen. No repitas la preparación. Espera al cliente y, si dice «sí, confirmo», solicita guardar_borrador. Todavía no se ha guardado." };
   }
   function fromSpeech(turn) {
     const family = bsOptions();
@@ -724,14 +744,8 @@ export function newCall({ crm, writer, sid, writable, existingOnly=false, signed
     },
     summary(number) { return plan?.turn === number ? summaryText(plan) : ""; },
     spokenSummary(number) { return plan?.turn === number ? summaryText(plan,true) : ""; },
-    matchesSummary(number,text) {
-      if (!plan || plan.turn!==number) return false;
-      const heard=oral(text);
-      // Solo la pareja exacta de nombre y referencia admite la lectura
-      // abreviada. En ella son obligatorios el modelo y el tipo de tope.
-      return [summaryText(plan),simpleBsSummary(plan)].filter(Boolean).some(expected=>
-        heard===oral(expected) || heard===oral(expected.slice(0,-confirmationQuestion.length)+alternateQuestion));
-    },
+    readingError(number,text) { return plan?.turn===number ? checkReading(plan,text) : "turno"; },
+    matchesSummary(number,text) { return plan?.turn===number && !checkReading(plan,text); },
     readyForConfirmation(number) { return !!plan && announced && number===plan.turn+1 && Date.now()<plan.until; },
     discardSummary:reset,
     blockedReason,
@@ -824,6 +838,34 @@ function confirmationKind(t) {
   return /^(?:confirmo|si lo confirmo|si confirmo gracias)$/.test(phrase) ? 1 : 0;
 }
 const repeat = phrase => ({ instructions:"Lee literalmente en español solo esta frase. No añadas nada. " + phrase, tool_choice:"none" });
+// La prueba externa requiere activar expresamente una única revisión en el
+// entorno de pruebas. Nunca sintetizar al arrancar o al reiniciar el servicio.
+export function voiceCheckEnabled(env) {
+  return env.RENDER_SERVICE_NAME==="ventytec-laura-pruebas" && draftScope(env)==="prueba" &&
+    /^[a-f0-9]{40}$/.test(env.RENDER_GIT_COMMIT) && env.LAURA_VERIFICAR_VOZ_SHA===env.RENDER_GIT_COMMIT;
+}
+async function loadReading(env) {
+  if (!voiceCheckEnabled(env)) return;
+  try {
+    const data=JSON.parse(await readFile(new URL("./.lectura.json",import.meta.url),"utf8"));
+    if (data.commit===env.RENDER_GIT_COMMIT && typeof data.script==="string" && typeof data.transcript==="string" &&
+        Array.isArray(data.chunks) && data.chunks.length && data.chunks.every(c=>typeof c==="string" && c.length) &&
+        data.chunks.join("").length<=700000) return data;
+  } catch { /* Si no hay audio verificado, se lee durante la llamada. */ }
+}
+// La locución no hereda la conversación, instrucciones del cliente ni
+// resultados de herramientas. Tampoco añade una lectura rechazada al historial.
+function readback(script, id, retry=false) {
+  const text = retry ? script.slice(0,-confirmationQuestion.length)+alternateQuestion : script;
+  return {
+    conversation:"none", metadata:{lectura:id}, tools:[], tool_choice:"none",
+    input:[{type:"message",role:"user",content:[{type:"input_text",
+      text:"Lee en voz alta el texto indicado, desde «Para» hasta «confirmo» inclusive."}]}],
+    instructions:"Eres una locutora española. Reproduce el texto literalmente, de principio a fin. " +
+      "No saludes, no contestes la pregunta, no añadas ni omitas palabras. " +
+      "Pronuncia también la última frase. Texto para leer:\n"+text
+  };
+}
 const receipt = result => result.estado === "borrador_verificado" ? saved.mensaje :
   result.estado === "sin_confirmar" ? "No pude verificar la confirmación. ¿Repasamos la solicitud otra vez?" :
   "No puedo confirmar el registro. Hace falta revisarlo con el equipo comercial.";
@@ -844,17 +886,52 @@ function toolArguments(name, json) {
 }
 const open = socket => socket?.readyState === WebSocket.OPEN;
 function bridge(connection, config) {
-  const {env, crm, writer, scope, gate, makeSocket, log} = config;
+  const {env, crm, writer, scope, gate, makeSocket, log, checkedReading} = config;
   let writable = false;
   let ai, call, streamSid, closed = false, ready = false, speaking = false;
-  let number = 0, pendingMark, currentInput, serial = Promise.resolve(), recovery = false;
+  let number = 0, pendingMark, pendingRead, readTimer, currentInput, serial = Promise.resolve(), recovery = false;
   const audio = [], replies = new Map(), handled = new Set(), transcripts = new Map();
   const active = () => !closed && open(connection) && open(ai);
   const send = (s,d) => { if (open(s)) s.send(JSON.stringify(d)); };
   const ask = response => send(ai,{type:"response.create",response:response || {}});
+  const readSummary = (retry=false) => {
+    const script = call.spokenSummary(number);
+    if (!script || !call.awaiting(number) || pendingMark) return;
+    if (writable && scope==="prueba" && checkedReading?.script===script &&
+        call.canPlay(checkedReading.transcript) && call.matchesSummary(number,checkedReading.transcript)) {
+      log("resumen_voz_comprobada");
+      return play(checkedReading.chunks,true);
+    }
+    pendingRead = randomBytes(12).toString("hex");
+    const id = pendingRead;
+    send(ai,{type:"response.create",event_id:id,response:readback(script,id,retry)});
+    clearTimeout(readTimer);
+    readTimer=setTimeout(()=>{
+      if (active() && id===pendingRead) retryReading("tiempo");
+    },15000);
+  };
+  const play = (chunks,summary) => {
+    recovery = false;
+    for (const payload of chunks) send(connection,{event:"media", streamSid,media:{payload}});
+    if (!summary) return;
+    log("resumen_enviado_a_voz");
+    pendingMark = { name:randomBytes(12).toString("hex"), number };
+    send(connection,{event:"mark",streamSid,mark:{name:pendingMark.name}});
+  };
+  const retryReading = reason => {
+    clearTimeout(readTimer);
+    pendingRead = undefined;
+    log("resumen_rechazado_"+reason);
+    if (!recovery) {
+      recovery = true;
+      return readSummary(true);
+    }
+    call.discardSummary();
+    ask(repeat("No he podido leer el resumen completo. El pedido sigue sin registrar. ¿Repetimos el resumen?"));
+  };
   const stop = () => {
     if (closed) return;
-    closed = true; clearTimeout(startTimer);
+    closed = true; clearTimeout(startTimer); clearTimeout(readTimer);
     if (ai && ai.readyState < WebSocket.CLOSING) ai.close();
     if (open(connection)) connection.close();
   };
@@ -875,9 +952,32 @@ function bridge(connection, config) {
     };
   };
   async function complete(response, buffer) {
-    if (!active() || response.status !== "completed" || buffer.turn !== number || speaking) return;
+    if (!active() || buffer.turn !== number || speaking || pendingMark) return;
+    const reading = buffer.reading;
+    if (reading) {
+      if (reading!==pendingRead || !call.awaiting(number)) return;
+      clearTimeout(readTimer);
+      pendingRead = undefined;
+      if (response.status!=="completed") return retryReading("incompleto");
+    } else if (pendingRead || response.status!=="completed") return;
     const turn = turnFor(number);
     const calls = response.output.filter(o => o.type === "function_call");
+    if (reading && calls.length) return retryReading("formato");
+    // La lectura aislada no forma parte del diálogo del modelo. Si vuelve
+    // a pedir preparar o identificar tras un «sí, confirmo» literal, prevalece
+    // exclusivamente el pedido ya oído. Nunca ejecutar los nuevos argumentos.
+    if (writable && call.readyForConfirmation(number) && calls.length===1 &&
+        ["preparar_borrador","identificar_cliente"].includes(calls[0].name) &&
+        calls[0].call_id && !handled.has(calls[0].call_id) && await turn.affirmative(true)) {
+      if (!active() || !turn.current()) return;
+      handled.add(calls[0].call_id);
+      const result = await call.invoke("guardar_borrador",{confirmado:true},turn);
+      if (!active()) return;
+      send(ai,{type:"conversation.item.create",item:{type:"function_call_output",
+        call_id:calls[0].call_id,output:JSON.stringify(result)}});
+      if (turn.current()) ask(repeat(receipt(result)));
+      return;
+    }
     if (calls.length) {
       let repliesSent = 0;
       let acknowledgement;
@@ -904,7 +1004,8 @@ function bridge(connection, config) {
       }
       if (repliesSent && active() && turn.current()) {
         const summary = call.spokenSummary(number);
-        ask(summary ? repeat(summary) : acknowledgement ? repeat(acknowledgement) : undefined);
+        if (summary) readSummary();
+        else ask(acknowledgement ? repeat(acknowledgement) : undefined);
       }
       return;
     }
@@ -926,44 +1027,33 @@ function bridge(connection, config) {
     // audio is not streamed first and filtered too late.
     const parts = response.output.flatMap(o => o.content || []).filter(p => ["audio","output_audio"].includes(p.type));
     const transcript = singleLine(parts.map(p => p.transcript).join(" "));
-    const isSummary = call.awaiting(number);
+    const isSummary = !!reading;
     if (!isSummary && !recovery && /\b(?:mas detalles|mas especific[oa]s?|mas informacion (?:del|sobre el) (?:modelo|producto)|referencia (?:exacta|completa)|(?:clave|codigo) (?:de (?:la )?opcion|intern[oa]))\b/.test(norm(transcript))) {
       const repair = call.clarification(turn);
       if (repair) {
-        recovery = true;
         log("pregunta_generica_sustituida");
-        ask(repeat(call.spokenSummary(number) || repair.frase));
+        if (call.awaiting(number)) readSummary();
+        else { recovery = true; ask(repeat(repair.frase)); }
         return;
       }
     }
-    const confirmedPrompt = isSummary && call.matchesSummary(number,transcript);
     const reason = !buffer.chunks.length || !parts.length || parts.some(p => !p.transcript?.trim()) ?
-      "incompleto" : call.blockedReason(transcript) || (isSummary && !confirmedPrompt ? "resumen" : null);
+      "incompleto" : call.blockedReason(transcript) || (isSummary ? call.readingError(number,transcript) : null);
     if (reason) {
       log("audio_bloqueado_" + reason);
-      if (isSummary) log("resumen_rechazado_" + reason);
+      if (isSummary) return retryReading(reason);
       if (!recovery) {
         recovery = true;
-        if (isSummary) ask(repeat(call.spokenSummary(number)));
-        else if (reason==="datos_innecesarios") ask({instructions:"Solo necesitas nombre de pila y empresa. Si ya tienes ambos, usa identificar_cliente ahora. Si falta uno, pregunta únicamente por ese dato. No leas información personal."});
+        if (reason==="datos_innecesarios") ask({instructions:"Solo necesitas nombre de pila y empresa. Si ya tienes ambos, usa identificar_cliente ahora. Si falta uno, pregunta únicamente por ese dato. No leas información personal."});
         else if (reason === "comercial") ask(repeat(noPrices));
         else if (reason === "registro" || reason === "envio") ask(repeat(writable ?
           "No puedo confirmar esa gestión. Hace falta revisarla con el equipo comercial." : readOnlyEnd));
         else if (reason==="cifras" && !/\d{6}/.test(transcript.replace(/[ .-]/g,""))) ask(repeat(modelQuestion));
         else ask({instructions:"Reformula tu última respuesta en español, sin cifras, importes, referencias ni datos personales. No confirmes registros ni envíos. Haz una sola pregunta breve relacionada con el último turno del cliente.",tool_choice:"none"});
-      } else if (isSummary) {
-        call.discardSummary();
-        ask(repeat("No he podido comprobar el resumen. El pedido sigue sin registrar. ¿Lo revisamos otra vez?"));
       }
       return;
     }
-    recovery = false;
-    for (const payload of buffer.chunks) send(connection,{event:"media", streamSid,media:{payload}});
-    if (isSummary) {
-      log("resumen_enviado_a_voz");
-      pendingMark = { name:randomBytes(12).toString("hex"), number };
-      send(connection,{event:"mark",streamSid,mark:{name:pendingMark.name}});
-    }
+    play(buffer.chunks,isSummary);
   }
   function receive(raw) {
     try {
@@ -974,11 +1064,12 @@ function bridge(connection, config) {
         ask(repeat(greeting));
         while (audio.length) send(ai,audio.shift());
       } else if (e.type === "input_audio_buffer.speech_started") {
-        if (pendingMark) {
+        if (pendingMark || pendingRead) {
+          clearTimeout(readTimer);
           log("resumen_interrumpido");
           call.discardSummary();
         }
-        speaking = true; number++; currentInput = undefined; pendingMark = null; recovery = false;
+        speaking = true; number++; currentInput = undefined; pendingMark = pendingRead = null; recovery = false;
         replies.clear();
         send(connection,{event:"clear",streamSid});
       } else if (e.type === "input_audio_buffer.committed") {
@@ -993,12 +1084,18 @@ function bridge(connection, config) {
         if (transcripts.size >= 12) transcripts.delete(transcripts.keys().next().value);
         transcripts.set(e.item_id, e.type.endsWith(".completed") ? confirmationKind(e.transcript) : 0);
       } else if (e.type === "response.created") {
-        replies.set(e.response.id,{turn:number,chunks:[],bytes:0});
+        const reading = e.response.metadata?.lectura;
+        if (reading && reading!==pendingRead) return;
+        replies.set(e.response.id,{turn:number,chunks:[],bytes:0,reading});
       } else if (["response.output_audio.delta","response.audio.delta"].includes(e.type)) {
         const b = replies.get(e.response_id);
         if (!b || typeof e.delta !== "string") return;
         b.bytes += e.delta.length;
-        if (b.bytes > 700000) { replies.delete(e.response_id); log("audio_largo"); return; }
+        if (b.bytes > 700000) {
+          replies.delete(e.response_id); log("audio_largo");
+          if (b.reading && b.reading===pendingRead) retryReading("largo");
+          return;
+        }
         b.chunks.push(e.delta);
       } else if (e.type === "response.done") {
         const b = replies.get(e.response.id);
@@ -1006,6 +1103,7 @@ function bridge(connection, config) {
         if (b) serial = serial.then(() => complete(e.response,b)).catch(() => log("respuesta_invalida"));
       } else if (e.type === "error") {
         log("error_realtime");
+        if (pendingRead && e.error?.event_id===pendingRead) retryReading("voz");
         if (!ready) stop();
       }
     } catch { log("evento_invalido"); }
@@ -1041,6 +1139,10 @@ function bridge(connection, config) {
         } else if (e.event === "mark" && pendingMark && e.mark?.name === pendingMark.name) {
           call.summaryPlayed(pendingMark.number);
           pendingMark = null;
+          // Solo comunicar que terminó la locución. La marca no es consentimiento.
+          send(ai,{type:"conversation.item.create",item:{type:"message",role:"system",content:[{
+            type:"input_text",text:"Se acaba de reproducir el resumen y la pregunta de autorización. Espera al cliente. Solo si confirma sin cambios, usa guardar_borrador."
+          }]}});
         }
       }
     } catch { log("evento_telefonico_invalido"); stop(); }
@@ -1050,7 +1152,7 @@ function bridge(connection, config) {
 }
 
 export async function buildApp({env=process.env, crm=makeCRM(env), logger=true,
-  makeSocket=(url,options) => new WebSocket(url,options)} = {}) {
+  makeSocket=(url,options) => new WebSocket(url,options), checkedReading} = {}) {
   const quiet = Fastify.LogController ?
     {logController:new Fastify.LogController({disableRequestLogging:true})} : {disableRequestLogging:true};
   const app = Fastify({logger,...quiet,bodyLimit:65536});
@@ -1062,6 +1164,8 @@ export async function buildApp({env=process.env, crm=makeCRM(env), logger=true,
   const gate = env.TWILIO_AUTH_TOKEN ? gateFor(address.origin,env.TWILIO_AUTH_TOKEN,scope,env.LAURA_TRIAL_ROUTE_SHA256) : null;
   const log = event => app.log.info({event},"LAURA");
   const writer = scope ? makeWriter(crm,env,log) : null;
+  checkedReading ??= await loadReading(env);
+  if (checkedReading) log("lectura_previa_disponible");
   log(scope === "prueba" ? "borradores_habilitados_prueba_restringida" : scope ? "borradores_habilitados" : "solo_consulta");
   app.get("/",async () => ({status:"ok",service:"Ventytec Voice assistant"}));
   app.all("/incoming-call",async (req,reply) => {
@@ -1074,7 +1178,7 @@ export async function buildApp({env=process.env, crm=makeCRM(env), logger=true,
   });
   app.get("/media-stream",{websocket:true}, connection => {
     if (!env.OPENAI_API_KEY) return connection.close();
-    bridge(connection,{env,crm,writer,scope,gate,makeSocket,log});
+    bridge(connection,{env,crm,writer,scope,gate,makeSocket,log,checkedReading});
   });
   return app;
 }
