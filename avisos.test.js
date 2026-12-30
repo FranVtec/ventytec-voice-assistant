@@ -95,3 +95,71 @@ for(const [field,ack] of [[{Digits:'1'},true],[{SpeechResult:'no lo he recibido'
     assert.equal((await post(app,'estado')).json().ack,ack);
   });
 }
+
+import {parsePlan} from './avisos.js';
+const date='2026-12-31T08:00:00+01:00', due=Date.parse(date);
+const plan={date,text:'Soy Laura. Ejemplo de aviso <uno> & dos.',retry:5};
+test('Fecha exacta de Madrid, caducidad, horario y máximo un reintento',()=>{
+  const parse=(patch={},time=due-86400000)=>parsePlan(JSON.stringify({...plan,...patch}),time);
+  assert.equal(new Date(parse().at).toISOString(),'2026-12-31T07:00:00.000Z');
+  for(const patch of [{date:'2026-12-31T07:59:00+01:00'},{date:'2026-12-31T22:00:00+01:00'},
+    {date:'2026-12-31T08:00:00'},{retry:10},{text:''}]) assert.equal(parse(patch),undefined);
+  assert.equal(parse({},due+91000),undefined);
+});
+async function bootPlan(t,{prior=false,voiceError=false,retry=5}={}){
+  const app=Fastify();t.after(()=>app.close());
+  app.addContentTypeParser('application/x-www-form-urlencoded',{parseAs:'string'},(_r,b,cb)=>cb(null,b));
+  let time=due-360000, voice=0;const queue=[],calls=[];
+  const schedule=(fn,ms)=>{queue.push({fn,time:time+ms});};
+  const request=async(url,opt)=>{
+    if(opt.method==='GET'){
+      assert.equal(new URL(url).searchParams.get('To'),mobile);
+      return Response.json({calls:[{date_created:new Date(prior?due:due-86400000).toUTCString()}]});
+    }
+    if(url.startsWith('https://api.openai.com/')){
+      voice++;assert.equal(JSON.parse(opt.body).input,plan.text);
+      if(voiceError) throw Error();
+      return new Response(Buffer.alloc(18000),{headers:{'content-type':'audio/mpeg'}});
+    }
+    calls.push({time, ...Object.fromEntries(opt.body)});
+    return Response.json({sid});
+  };
+  installAlerts(app,{...env,LAURA_AVISO_UNICO:JSON.stringify({...plan,retry}),TWILIO_ACCOUNT_SID:account,
+    LAURA_AVISO_CONTROL_SHA256:'',LAURA_AVISO_HASTA:''},origin,{request,now:()=>time,schedule});
+  await app.listen({host:'127.0.0.1',port:0});
+  await new Promise(r=>setImmediate(r));
+  const advance=async target=>{
+    while(queue.length && queue[0].time<=target){
+      const item=queue.shift(); time=item.time; await item.fn();
+    }
+    time=target;
+  };
+  assert.equal((await post(app,'llamar',{})).statusCode,403);
+  assert.equal((await app.inject('/avisos/disponible')).statusCode,prior?503:200);
+  assert.equal(calls.length,0);
+  await advance(due-1);assert.equal(voice,1);assert.equal(calls.length,0);
+  await advance(due);
+  return {app,calls,advance};
+}
+test('Aviso a las 8, reintento a las 8:05 sin respuesta, ningún tercer intento',async t=>{
+  const {calls,advance,app}=await bootPlan(t);
+  assert.equal(calls[0].time,due);assert.equal(calls[0].To,mobile);
+  assert.match(calls[0].Twiml,/<Play>/);
+  await hook(app,base+'resultado',{...out,CallStatus:'completed'});
+  await advance(due+299999);assert.equal(calls.length,1);
+  await advance(due+86400000);assert.deepEqual(calls.map(x=>x.time),[due,due+300000]);
+});
+test('La confirmación firmada cancela la segunda llamada',async t=>{
+  const {app,calls,advance}=await bootPlan(t);
+  await hook(app,base+'respuesta',{...out,SpeechResult:'Recibido.'});
+  await advance(due+86400000);assert.equal(calls.length,1);
+});
+test('Al reiniciar no se repite un envío que consta en Twilio',async t=>{
+  const {calls,advance}=await bootPlan(t,{prior:true});
+  await advance(due+86400000);assert.equal(calls.length,0);
+});
+test('Locución de respaldo con XML escapado si falla la voz principal',async t=>{
+  const {calls,advance}=await bootPlan(t,{voiceError:true,retry:0});
+  await advance(due+86400000);assert.equal(calls.length,1);
+  assert.match(calls[0].Twiml,/&lt;uno&gt; &amp; dos/);
+});

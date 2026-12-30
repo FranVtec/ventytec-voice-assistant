@@ -1,4 +1,4 @@
-// Piloto de una llamada. No agenda tareas, no lee correos ni accede a Zoho.
+// Prueba manual o aviso único autorizado en Render. Nunca toma el destino ni el texto de una URL.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const digest = s => createHash('sha256').update(s).digest('hex');
@@ -6,7 +6,7 @@ const nonce = () => randomBytes(24).toString('hex');
 const isAccount = s => /^AC[a-f0-9]{32}$/i.test(s);
 const isCall = s => /^CA[a-f0-9]{32}$/i.test(s);
 const hora = new Intl.DateTimeFormat('es-ES',{timeZone:'Europe/Madrid', hour:'2-digit',hourCycle:'h23'});
-const script = 'Hola, Francisco. Soy Laura, la asistente virtual de Ventytec. Esta es una prueba de los avisos por teléfono. Si me escuchas bien, di recibido o pulsa uno.';
+const testScript = 'Hola, Francisco. Soy Laura, la asistente virtual de Ventytec. Esta es una prueba de los avisos por teléfono. Si me escuchas bien, di recibido o pulsa uno.';
 const same = (a,b) => typeof b === 'string' && Buffer.byteLength(b) === Buffer.byteLength(a) &&
   timingSafeEqual(Buffer.from(a),Buffer.from(b));
 
@@ -20,14 +20,17 @@ function signed(req, origin, token) {
   if (same(mac,req.headers['x-twilio-signature'])) return fields;
 }
 
-export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}) {
+export function installAlerts(app, env, origin, {request=fetch, now=Date.now, schedule}={}) {
   const {TWILIO_AUTH_TOKEN:token, LAURA_AVISO_CONTROL_SHA256:key,
     LAURA_AVISO_MOVIL:mobile, LAURA_AVISO_DESDE:line, LAURA_TRIAL_ROUTE_SHA256:route} = env;
   const until = Date.parse(env.LAURA_AVISO_HASTA);
+  const manual = /^[0-9a-f]{64}$/.test(key) && Number.isFinite(until);
+  const plan = parsePlan(env.LAURA_AVISO_UNICO,now());
+  if (!manual && !plan) return;
+  const script=plan?.text || testScript;
   if (env.RENDER_SERVICE_NAME !== 'ventytec-laura-pruebas' ||
       origin !== 'https://ventytec-laura-pruebas.onrender.com' ||
-      env.LAURA_CRM_DRAFTS !== 'prueba' || !token || !env.OPENAI_API_KEY ||
-      !/^[0-9a-f]{64}$/.test(key) || !Number.isFinite(until)) return;
+      env.LAURA_CRM_DRAFTS !== 'prueba' || !token || !env.OPENAI_API_KEY) return;
   // Ruta inversa de la autorización de entrada ya configurada, sin parámetros de destino externos.
   const paired = /^\+34[67]\d{8}$/.test(mobile) && /^\+34951\d{6}$/.test(line) &&
     digest(mobile+'|'+line) === route;
@@ -37,7 +40,7 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}
   const media='/avisos/voz/'+nonce()+'.mp3';
   const base='/avisos/prueba';
   const withinHours=()=>{const h=Number(hora.format(now()));return h>=8 && h<22};
-  const active=()=> now()<until;
+  const active=()=> manual && !plan && now()<until;
   const denied=reply=>reply.code(403).send({error:'denegado'});
   const control=async(req,reply)=>{
     reply.header('Cache-Control','no-store');
@@ -55,6 +58,10 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}
   app.post(base+'/preparar',{preHandler:control},async(req,reply)=>{
     if (!paired || !withinHours() || stage!=='pendiente' || req.body?.tipo!=='prueba')
       return reply.code(409).send({error:'no_disponible'});
+    if (!await prepare()) return reply.code(502).send({error});
+    return {challenge};
+  });
+  async function prepare(){
     stage='voz';
     try {
       const res=await request('https://api.openai.com/v1/audio/speech',{
@@ -67,11 +74,11 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}
       const buf=Buffer.from(await res.arrayBuffer());
       if (buf.length<10000 || buf.length>1000000) throw Error();
       audio=buf; challenge=nonce(); stage='lista'; error=null;
-      return {challenge};
+      return true;
     } catch {
-      stage='pendiente';error='voz';return reply.code(502).send({error});
+      stage='pendiente';error='voz';return false;
     }
-  });
+  }
   app.get(media,async(_req,reply)=>{
     if (!audio || now()>=audioUntil) return reply.code(404).send();
     played=true;
@@ -82,29 +89,38 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}
     if (!paired || !account || !withinHours() || !audio || stage!=='lista' || !challenge ||
         !same(challenge,req.body?.challenge) || Object.keys(req.body).length!==1)
       return reply.code(409).send({error:'no_disponible'});
-    // Consumir antes de hacer I/O. Si falla la red, el resultado es incierto y no se reenvía.
+    await dial();
+    return stage==='solicitada'?{stage}:reply.code(502).send({stage,error});
+  });
+  const endpoint = ()=>'https://api.twilio.com/2010-04-01/Accounts/'+account+'/Calls.json';
+  const headers = ()=>({Authorization:'Basic '+Buffer.from(account+':'+token).toString('base64')});
+  async function dial(){
+    // Consumir el permiso antes del POST. Un fallo de red no implica que Twilio no haya marcado.
+    call=null; answered=false; played=false; error=null;
     challenge=null; stage='enviando';audioUntil=now()+180000;
+    const playback=audio?'<Play>'+origin+media+'</Play>':
+      '<Say language="es-ES">'+script.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')+'</Say>';
     const xml='<Response><Gather input="speech dtmf" language="es-ES" numDigits="1" '+
       'timeout="6" speechTimeout="auto" actionOnEmptyResult="true" action="'+origin+result+
-      '" method="POST"><Play>'+origin+media+'</Play></Gather><Hangup/></Response>';
+      '" method="POST">'+playback+'</Gather><Hangup/></Response>';
     const body=new URLSearchParams({From:line,To:mobile,Twiml:xml,Timeout:'22',TimeLimit:'50',
       Record:'false',StatusCallback:origin+status,StatusCallbackMethod:'POST',StatusCallbackEvent:'completed'});
     try {
-      const res=await request('https://api.twilio.com/2010-04-01/Accounts/'+account+'/Calls.json',{
+      const res=await request(endpoint(),{
         method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),body,
-        headers:{Authorization:'Basic '+Buffer.from(account+':'+token).toString('base64')}
+        headers:headers()
       });
       const data=await res.json();
       if (!res.ok || !isCall(data.sid)) {
         error=Number.isInteger(data.code)?data.code:'twilio';
         stage=res.status>=400 && res.status<500?'rechazada':'incierta';
-        return reply.code(502).send({stage,error});
+        return;
       }
-      call=data.sid;stage='solicitada';return {stage};
+      call=data.sid;stage='solicitada';
     } catch {
-      stage='incierta';return reply.code(502).send({stage});
+      stage='incierta';
     }
-  });
+  }
   for(const path of [result,status]) app.post(path,async(req,reply)=>{
     const p=signed(req,origin,token);
     if (!call || now()>=audioUntil || !p || p.get('AccountSid')!==account || p.get('CallSid')!==call ||
@@ -118,8 +134,39 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}
     const phrase=(p.get('SpeechResult')||'').toLowerCase().trim().replace(/[.!¡,]+/g,'');
     if (!answered) ack=p.get('Digits')==='1' || ['recibido','sí recibido','si recibido'].includes(phrase);
     answered=true;
+    if(plan && ack) app.log.info({event:'aviso_confirmado'},'LAURA');
     return reply.type('text/xml').send('<Response><Hangup/></Response>');
   });
+  if (plan && account && paired) {
+    // El control manual queda cerrado. El temporizador se crea una vez por proceso al escuchar.
+    const log=event=>app.log.info({event},'LAURA');
+    const recent=async()=>{
+      const url=endpoint()+'?'+new URLSearchParams({From:line,To:mobile,PageSize:'50'});
+      const res=await request(url,{method:'GET',headers:headers(),redirect:'error',signal:AbortSignal.timeout(7000)});
+      if (!res.ok) throw Error();
+      const data=await res.json();
+      if(!Array.isArray(data.calls)) throw Error();
+      return data.calls.some(c=>!Number.isFinite(Date.parse(c.date_created)) || Date.parse(c.date_created)>=plan.at-2000);
+    };
+    let stop, validated=false;
+    // Lectura de disponibilidad sin contenido del aviso, hora, teléfonos ni controles.
+    app.get('/avisos/disponible',async(_req,reply)=>{
+      reply.header('Cache-Control','no-store');
+      if(!validated || now()>plan.at+90000) return reply.code(503).send({status:'unavailable'});
+      return {status:'ok'};
+    });
+    app.addHook('onListen',async()=>{
+      stop=runPlan(plan,{now,log,schedule,recent,prepare,confirmed:()=>ack,send:async()=>{
+        await dial();log('aviso_'+stage);
+      }});
+      if (now()<plan.at) {
+        try {validated=!await recent();} catch {validated=false;}
+        log(validated?'aviso_linea_validada':'aviso_linea_pendiente');
+      }
+    });
+    app.addHook('onClose',async()=>stop?.());
+    return;
+  }
   // Se invoca exclusivamente tras validar la firma Twilio en gate.issue. Nunca marca al recibir una llamada.
   return function observeVerifiedInbound(body) {
     if (!paired || account || !active() || typeof body!=='string') return;
@@ -128,4 +175,57 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}
         p.get('From')===mobile && p.get('To')===line && p.get('Direction')==='inbound' &&
         !p.get('ForwardedFrom') && isAccount(p.get('AccountSid'))) account=p.get('AccountSid');
   };
+}
+
+export function parsePlan(raw,now){
+  try {
+    const {date,text,retry}=JSON.parse(raw);
+    if (typeof date!=='string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:00(?:Z|[+-]\d\d:\d\d)$/.test(date) ||
+        typeof text!=='string' || text.length<5 || text.length>260 || /[\x00-\x1f]/.test(text) ||
+        ![0,5].includes(retry)) return;
+    const at=Date.parse(date);
+    if (!Number.isFinite(at) || now>at+90000 || at-now>20*86400000) return;
+    const h=Number(hora.format(at));
+    if(h<8 || h>=22) return;
+    return {at,text,retry};
+  } catch { return; }
+}
+
+// Un único proceso de Render. El arranque tardío consulta primero las llamadas ya creadas.
+// Nunca se reconstruye un reintento tras reiniciar si no se puede saber si se confirmó.
+export function runPlan(plan,{now,log,recent,prepare,confirmed,send,
+  schedule=(fn,ms)=>setTimeout(fn,ms).unref()}) {
+  let stopped=false, sent=false, retried=false, preparation;
+  const timers=[];
+  function at(time,fn){
+    timers.push(schedule(async()=>{
+      if(stopped) return;
+      try {await fn();} catch { log('aviso_error'); }
+    },Math.max(0,time-now())));
+  }
+  const voice=()=>preparation ??= prepare().then(ok=>log(ok?'aviso_audio_listo':'aviso_voz_alternativa'));
+  const allowed=time=>!stopped && !confirmed() && now()>=time && now()<=time+90000 &&
+    Number(hora.format(now()))>=8 && Number(hora.format(now()))<22;
+  log('aviso_programado');
+  at(plan.at-120000,voice);
+  at(plan.at,async()=>{
+    if(sent || !allowed(plan.at)) return;
+    sent=true;
+    let prior;
+    try { prior=await recent(); } catch { prior=await recent(); }
+    if (prior) return log('aviso_ya_solicitado');
+    await voice();
+    if(!allowed(plan.at)) return;
+    log('aviso_intento_1');
+    await send();
+    if(plan.retry!==5) return;
+    const next=plan.at+300000;
+    at(next,async()=>{
+      if(retried || !allowed(next)) return;
+      retried=true;
+      log('aviso_intento_2');
+      await send();
+    });
+  });
+  return ()=>{stopped=true;timers.forEach(clearTimeout)};
 }
