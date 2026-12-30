@@ -1,4 +1,5 @@
 // Laura · Ventytec Soluciones · Node >=20 · ESM
+import { installAlerts } from "./avisos.js";
 import Fastify from "fastify";
 import websocket from "@fastify/websocket";
 import WebSocket from "ws";
@@ -1168,9 +1169,11 @@ export async function buildApp({env=process.env, crm=makeCRM(env), logger=true,
   if (checkedReading) log("lectura_previa_disponible");
   log(scope === "prueba" ? "borradores_habilitados_prueba_restringida" : scope ? "borradores_habilitados" : "solo_consulta");
   app.get("/",async () => ({status:"ok",service:"Ventytec Voice assistant"}));
+  const observeInbound = gate && scope === "prueba" ? installAlerts(app,env,address.origin) : null;
   app.all("/incoming-call",async (req,reply) => {
     const grant = gate?.issue(req);
     if (gate && !grant) return reply.code(403).send("Forbidden");
+    if (grant) observeInbound?.(req.body);
     const param = grant ? '<Parameter name="grant" value="' + grant + '"/>' : "";
     const xml = '<?xml version="1.0" encoding="UTF-8"?><Response><Connect><Stream url="wss://' +
       address.host + '/media-stream">' + param + '</Stream></Connect></Response>';

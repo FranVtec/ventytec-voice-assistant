@@ -1,0 +1,131 @@
+// Piloto de una llamada. No agenda tareas, no lee correos ni accede a Zoho.
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+
+const digest = s => createHash('sha256').update(s).digest('hex');
+const nonce = () => randomBytes(24).toString('hex');
+const isAccount = s => /^AC[a-f0-9]{32}$/i.test(s);
+const isCall = s => /^CA[a-f0-9]{32}$/i.test(s);
+const hora = new Intl.DateTimeFormat('es-ES',{timeZone:'Europe/Madrid', hour:'2-digit',hourCycle:'h23'});
+const script = 'Hola, Francisco. Soy Laura, la asistente virtual de Ventytec. Esta es una prueba de los avisos por teléfono. Si me escuchas bien, di recibido o pulsa uno.';
+const same = (a,b) => typeof b === 'string' && Buffer.byteLength(b) === Buffer.byteLength(a) &&
+  timingSafeEqual(Buffer.from(a),Buffer.from(b));
+
+function signed(req, origin, token) {
+  if (typeof req.body !== 'string' || req.url.includes('?')) return;
+  const fields = new URLSearchParams(req.body);
+  const keys = [...fields.keys()].sort();
+  if (new Set(keys).size !== keys.length) return;
+  const payload = keys.map(k => k + fields.get(k)).join('');
+  const mac = createHmac('sha1',token).update(origin + req.url + payload).digest('base64');
+  if (same(mac,req.headers['x-twilio-signature'])) return fields;
+}
+
+export function installAlerts(app, env, origin, {request=fetch, now=Date.now}={}) {
+  const {TWILIO_AUTH_TOKEN:token, LAURA_AVISO_CONTROL_SHA256:key,
+    LAURA_AVISO_MOVIL:mobile, LAURA_AVISO_DESDE:line, LAURA_TRIAL_ROUTE_SHA256:route} = env;
+  const until = Date.parse(env.LAURA_AVISO_HASTA);
+  if (env.RENDER_SERVICE_NAME !== 'ventytec-laura-pruebas' ||
+      origin !== 'https://ventytec-laura-pruebas.onrender.com' ||
+      env.LAURA_CRM_DRAFTS !== 'prueba' || !token || !env.OPENAI_API_KEY ||
+      !/^[0-9a-f]{64}$/.test(key) || !Number.isFinite(until)) return;
+  // Ruta inversa de la autorización de entrada ya configurada, sin parámetros de destino externos.
+  const paired = /^\+34[67]\d{8}$/.test(mobile) && /^\+34951\d{6}$/.test(line) &&
+    digest(mobile+'|'+line) === route;
+  let account = isAccount(env.TWILIO_ACCOUNT_SID) ? env.TWILIO_ACCOUNT_SID : null;
+  let call=null, audio=null, challenge=null, error=null, stage='pendiente', ack=false;
+  let audioUntil=0, played=false, answered=false;
+  const media='/avisos/voz/'+nonce()+'.mp3';
+  const base='/avisos/prueba';
+  const withinHours=()=>{const h=Number(hora.format(now()));return h>=8 && h<22};
+  const active=()=> now()<until;
+  const denied=reply=>reply.code(403).send({error:'denegado'});
+  const control=async(req,reply)=>{
+    reply.header('Cache-Control','no-store');
+    const a=req.headers.authorization;
+    if (!active() || !/^Bearer [a-f0-9]{64}$/.test(a) || !same(key,digest(a.slice(7)))) return denied(reply);
+  };
+  app.post(base+'/estado',{preHandler:control},async()=>({
+    paired, linked:!!account, stage, played, answered, ack, error, withinHours:withinHours()
+  }));
+  // El identificador de cuenta no es el token. Solo permite configurar Render tras el enlace firmado.
+  app.post(base+'/cuenta',{preHandler:control},async(_req,reply)=>{
+    if (!paired || !account) return denied(reply);
+    return {account};
+  });
+  app.post(base+'/preparar',{preHandler:control},async(req,reply)=>{
+    if (!paired || !withinHours() || stage!=='pendiente' || req.body?.tipo!=='prueba')
+      return reply.code(409).send({error:'no_disponible'});
+    stage='voz';
+    try {
+      const res=await request('https://api.openai.com/v1/audio/speech',{
+        method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),
+        headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},
+        body:JSON.stringify({model:'gpt-4o-mini-tts',voice:'marin',input:script,response_format:'mp3',
+          instructions:'Habla en español de España con naturalidad, claridad y tono cercano. Lee únicamente el texto.'})
+      });
+      if (!res.ok || !res.headers.get('content-type')?.startsWith('audio/')) throw Error();
+      const buf=Buffer.from(await res.arrayBuffer());
+      if (buf.length<10000 || buf.length>1000000) throw Error();
+      audio=buf; challenge=nonce(); stage='lista'; error=null;
+      return {challenge};
+    } catch {
+      stage='pendiente';error='voz';return reply.code(502).send({error});
+    }
+  });
+  app.get(media,async(_req,reply)=>{
+    if (!audio || now()>=audioUntil) return reply.code(404).send();
+    played=true;
+    return reply.header('Cache-Control','private, no-store').type('audio/mpeg').send(audio);
+  });
+  const result=base+'/respuesta', status=base+'/resultado';
+  app.post(base+'/llamar',{preHandler:control},async(req,reply)=>{
+    if (!paired || !account || !withinHours() || !audio || stage!=='lista' || !challenge ||
+        !same(challenge,req.body?.challenge) || Object.keys(req.body).length!==1)
+      return reply.code(409).send({error:'no_disponible'});
+    // Consumir antes de hacer I/O. Si falla la red, el resultado es incierto y no se reenvía.
+    challenge=null; stage='enviando';audioUntil=now()+180000;
+    const xml='<Response><Gather input="speech dtmf" language="es-ES" numDigits="1" '+
+      'timeout="6" speechTimeout="auto" actionOnEmptyResult="true" action="'+origin+result+
+      '" method="POST"><Play>'+origin+media+'</Play></Gather><Hangup/></Response>';
+    const body=new URLSearchParams({From:line,To:mobile,Twiml:xml,Timeout:'22',TimeLimit:'50',
+      Record:'false',StatusCallback:origin+status,StatusCallbackMethod:'POST',StatusCallbackEvent:'completed'});
+    try {
+      const res=await request('https://api.twilio.com/2010-04-01/Accounts/'+account+'/Calls.json',{
+        method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),body,
+        headers:{Authorization:'Basic '+Buffer.from(account+':'+token).toString('base64')}
+      });
+      const data=await res.json();
+      if (!res.ok || !isCall(data.sid)) {
+        error=Number.isInteger(data.code)?data.code:'twilio';
+        stage=res.status>=400 && res.status<500?'rechazada':'incierta';
+        return reply.code(502).send({stage,error});
+      }
+      call=data.sid;stage='solicitada';return {stage};
+    } catch {
+      stage='incierta';return reply.code(502).send({stage});
+    }
+  });
+  for(const path of [result,status]) app.post(path,async(req,reply)=>{
+    const p=signed(req,origin,token);
+    if (!call || now()>=audioUntil || !p || p.get('AccountSid')!==account || p.get('CallSid')!==call ||
+        p.get('To')!==mobile || p.get('From')!==line) return denied(reply);
+    if (path===status) {
+      const s=p.get('CallStatus');
+      if (['completed','busy','no-answer','failed','canceled'].includes(s)) stage=s;
+      if (/^\d{4,6}$/.test(p.get('ErrorCode'))) error=Number(p.get('ErrorCode'));
+      return reply.code(204).send();
+    }
+    const phrase=(p.get('SpeechResult')||'').toLowerCase().trim().replace(/[.!¡,]+/g,'');
+    if (!answered) ack=p.get('Digits')==='1' || ['recibido','sí recibido','si recibido'].includes(phrase);
+    answered=true;
+    return reply.type('text/xml').send('<Response><Hangup/></Response>');
+  });
+  // Se invoca exclusivamente tras validar la firma Twilio en gate.issue. Nunca marca al recibir una llamada.
+  return function observeVerifiedInbound(body) {
+    if (!paired || account || !active() || typeof body!=='string') return;
+    const p=new URLSearchParams(body);
+    if (['AccountSid','From','To','Direction'].every(k=>p.getAll(k).length===1) &&
+        p.get('From')===mobile && p.get('To')===line && p.get('Direction')==='inbound' &&
+        !p.get('ForwardedFrom') && isAccount(p.get('AccountSid'))) account=p.get('AccountSid');
+  };
+}
