@@ -1267,3 +1267,86 @@ if (voiceCheckEnabled(process.env)) test("comprobar la voz de la versión autori
   await writeFile(new URL("./.lectura.json",import.meta.url),JSON.stringify(audio),{mode:0o600});
   console.log(JSON.stringify({event:"voz_previa_verificada"}));
 });
+
+
+import { installAlerts } from "./avisos.js";
+test("aviso: reproducción completa antes de escuchar, saludo no confirma y permite reintento",async()=>{
+  const now=()=>Date.parse("2027-01-02T10:00:00Z");
+  const origin="https://ventytec-laura-pruebas.onrender.com";
+  const mobile="+34600000000",line="+34951000000",token="local-alert-only";
+  const account="AC"+"a".repeat(32),call="CA"+"b".repeat(32),secret="b".repeat(64);
+  const hash=x=>createHash("sha256").update(x).digest("hex");
+  const routes=new Map(),events=[],requests=[];
+  const app={log:{info:e=>events.push(e)},get:(p,h)=>routes.set(p,{handler:h}),
+    post:(p,opts,h)=>routes.set(p,h?{...opts,handler:h}:{handler:opts})};
+  installAlerts(app,{RENDER_SERVICE_NAME:"ventytec-laura-pruebas",OPENAI_API_KEY:"fake",
+    TWILIO_AUTH_TOKEN:token,LAURA_CRM_DRAFTS:"prueba",TWILIO_ACCOUNT_SID:account,
+    LAURA_AVISO_CONTROL_SHA256:hash(secret),LAURA_AVISO_MOVIL:mobile,LAURA_AVISO_DESDE:line,
+    LAURA_TRIAL_ROUTE_SHA256:hash(mobile+"|"+line),LAURA_AVISO_HASTA:"2027-01-02T22:00:00Z"},origin,{
+    now,request:async(url,opts)=>{
+      requests.push({url,body:opts.body});
+      if(url.includes("/audio/speech")) return new Response(new Uint8Array(12000),{headers:{"Content-Type":"audio/mpeg"}});
+      assert.match(url,/api\.twilio\.com/);
+      return new Response(JSON.stringify({sid:call}),{headers:{"Content-Type":"application/json"}});
+    }
+  });
+  const invoke=async(path,req={})=>{
+    const r=routes.get(path);assert.ok(r,path);
+    let status=200,sent=false,body;
+    const rep={code:n=>{status=n;return rep},header:()=>rep,type:()=>rep,send:x=>{sent=true;body=x;return rep}};
+    req={headers:{authorization:"Bearer "+secret},url:path,...req};
+    if(r.preHandler)await r.preHandler(req,rep);
+    if(!sent){const result=await r.handler(req,rep);if(!sent)body=result;}
+    return {status,body};
+  };
+  const base="/avisos/prueba";
+  const prep=await invoke(base+"/preparar",{body:{tipo:"prueba"}});
+  assert.ok(prep.body.challenge);
+  assert.equal((await invoke(base+"/llamar",{body:{challenge:prep.body.challenge}})).body.stage,"solicitada");
+  const xml=requests[1].body.get("Twiml");
+  assert.match(xml,/<Response><Play>[^<]+<\/Play><Gather/);
+  assert.doesNotMatch(xml,/<Gather[^>]*><Play>/);
+  const media=xml.match(/<Play>[^<]+?(\/avisos\/voz\/[^<]+)<\/Play>/)[1];
+  assert.equal((await invoke(media)).status,200);
+  const callback=async(fields,valid=true)=>{
+    const params=new URLSearchParams({AccountSid:account,CallSid:call,To:mobile,From:line,...fields});
+    const payload=[...params.keys()].sort().map(k=>k+params.get(k)).join("");
+    const path=base+"/respuesta";
+    return invoke(path,{body:params.toString(),headers:{"x-twilio-signature":valid?createHmac("sha1",token).update(origin+path+payload).digest("base64"):"invalid"}});
+  };
+  assert.equal((await callback({SpeechResult:"recibido"},false)).status,403);
+  const first=await callback({SpeechResult:"Hola"});
+  assert.match(first.body,/<Response><Play>[^<]+<\/Play><Gather/);
+  let state=(await invoke(base+"/estado")).body;
+  assert.equal(state.ack,false);
+  assert.equal(state.played,true);
+  const second=await callback({SpeechResult:"Sí, recibido."});
+  assert.match(second.body,/aviso confirmado/);
+  state=(await invoke(base+"/estado")).body;
+  assert.equal(state.ack,true);
+  assert.equal(requests.length,2);
+  assert.ok(events.find(e=>e.event==="aviso_confirmado"));
+});
+test("aviso: silencio y respuesta no válida nunca se confirman",async()=>{
+  const now=()=>Date.parse("2027-01-02T10:00:00Z"), origin="https://ventytec-laura-pruebas.onrender.com";
+  const mobile="+34600000000",line="+34951000000",token="local-alert-only",account="AC"+"a".repeat(32),call="CA"+"b".repeat(32),secret="c".repeat(64);
+  const hash=x=>createHash("sha256").update(x).digest("hex");
+  const routes=new Map();
+  installAlerts({log:{info:()=>{}},get:(p,h)=>routes.set(p,h),post:(p,o,h)=>routes.set(p,h||o)},
+    {RENDER_SERVICE_NAME:"ventytec-laura-pruebas",OPENAI_API_KEY:"fake",TWILIO_AUTH_TOKEN:token,LAURA_CRM_DRAFTS:"prueba",
+    TWILIO_ACCOUNT_SID:account,LAURA_AVISO_CONTROL_SHA256:hash(secret),LAURA_AVISO_MOVIL:mobile,LAURA_AVISO_DESDE:line,
+    LAURA_TRIAL_ROUTE_SHA256:hash(mobile+"|"+line),LAURA_AVISO_HASTA:"2027-01-02T22:00:00Z"},origin,{
+      now,request:async url=>url.includes("/audio/speech")?new Response(new Uint8Array(12000),{headers:{"Content-Type":"audio/mpeg"}}):new Response(JSON.stringify({sid:call}))});
+  const base="/avisos/prueba";
+  const invoke=async(path,req)=>{let result;const rep={code:()=>rep,type:()=>rep,header:()=>rep,send:x=>{result=x;return rep}};
+    const returned=await routes.get(path)({url:path,headers:{},...req},rep);return result??returned;};
+  const prep=await invoke(base+"/preparar",{body:{tipo:"prueba"}});
+  await invoke(base+"/llamar",{body:{challenge:prep.challenge}});
+  const callback=async(fields)=>{const path=base+"/respuesta";
+    const p=new URLSearchParams({AccountSid:account,CallSid:call,To:mobile,From:line,...fields});
+    const signature=createHmac("sha1",token).update(origin+path+[...p.keys()].sort().map(k=>k+p.get(k)).join("")).digest("base64");
+    return invoke(path,{body:p.toString(),headers:{"x-twilio-signature":signature}});};
+  assert.match(await callback({}),/<Play>[^<]+<\/Play><Gather/);
+  assert.match(await callback({Digits:"2"}),/No he podido confirmar/);
+  assert.equal((await invoke(base+"/estado",{})).ack,false);
+});

@@ -36,7 +36,7 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now, sc
     digest(mobile+'|'+line) === route;
   let account = isAccount(env.TWILIO_ACCOUNT_SID) ? env.TWILIO_ACCOUNT_SID : null;
   let call=null, audio=null, challenge=null, error=null, stage='pendiente', ack=false;
-  let audioUntil=0, played=false, answered=false;
+  let audioUntil=0, played=false, answered=false, responses=0;
   const media='/avisos/voz/'+nonce()+'.mp3';
   const base='/avisos/prueba';
   const withinHours=()=>{const h=Number(hora.format(now()));return h>=8 && h<22};
@@ -81,6 +81,7 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now, sc
   }
   app.get(media,async(_req,reply)=>{
     if (!audio || now()>=audioUntil) return reply.code(404).send();
+    if (!played) app.log.info({event:'aviso_audio_servido'},'LAURA');
     played=true;
     return reply.header('Cache-Control','private, no-store').type('audio/mpeg').send(audio);
   });
@@ -94,16 +95,19 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now, sc
   });
   const endpoint = ()=>'https://api.twilio.com/2010-04-01/Accounts/'+account+'/Calls.json';
   const headers = ()=>({Authorization:'Basic '+Buffer.from(account+':'+token).toString('base64')});
+  const playback=()=>audio?'<Play>'+origin+media+'</Play>':
+    '<Say language="es-ES">'+script.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')+'</Say>';
+  // El aviso completo se reproduce fuera de Gather. Hablar al descolgar no corta el mensaje.
+  const gather=()=>'<Gather input="speech dtmf" language="es-ES" numDigits="1" '+
+    'timeout="6" speechTimeout="auto" actionOnEmptyResult="true" action="'+origin+result+
+    '" method="POST"><Say language="es-ES">Para confirmar, di recibido o pulsa uno.</Say></Gather><Hangup/>';
+  const messageAndConfirmation=()=>'<Response>'+playback()+gather()+'</Response>';
   async function dial(){
     // Consumir el permiso antes del POST. Un fallo de red no implica que Twilio no haya marcado.
-    call=null; answered=false; played=false; error=null;
+    call=null; answered=false; played=false; error=null; responses=0;
     challenge=null; stage='enviando';audioUntil=now()+180000;
-    const playback=audio?'<Play>'+origin+media+'</Play>':
-      '<Say language="es-ES">'+script.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')+'</Say>';
-    const xml='<Response><Gather input="speech dtmf" language="es-ES" numDigits="1" '+
-      'timeout="6" speechTimeout="auto" actionOnEmptyResult="true" action="'+origin+result+
-      '" method="POST">'+playback+'</Gather><Hangup/></Response>';
-    const body=new URLSearchParams({From:line,To:mobile,Twiml:xml,Timeout:'22',TimeLimit:'50',
+    const xml=messageAndConfirmation();
+    const body=new URLSearchParams({From:line,To:mobile,Twiml:xml,Timeout:'22',TimeLimit:'90',
       Record:'false',StatusCallback:origin+status,StatusCallbackMethod:'POST',StatusCallbackEvent:'completed'});
     try {
       const res=await request(endpoint(),{
@@ -127,15 +131,28 @@ export function installAlerts(app, env, origin, {request=fetch, now=Date.now, sc
         p.get('To')!==mobile || p.get('From')!==line) return denied(reply);
     if (path===status) {
       const s=p.get('CallStatus');
-      if (['completed','busy','no-answer','failed','canceled'].includes(s)) stage=s;
+      if (['completed','busy','no-answer','failed','canceled'].includes(s)) {
+        stage=s;
+        app.log.info({event:'aviso_fin',status:s,ack},'LAURA');
+      }
       if (/^\d{4,6}$/.test(p.get('ErrorCode'))) error=Number(p.get('ErrorCode'));
       return reply.code(204).send();
     }
-    const phrase=(p.get('SpeechResult')||'').toLowerCase().trim().replace(/[.!¡,]+/g,'');
-    if (!answered) ack=p.get('Digits')==='1' || ['recibido','sí recibido','si recibido'].includes(phrase);
+    const phrase=(p.get('SpeechResult')||'').toLowerCase().normalize('NFD')
+      .replace(/\p{M}/gu,'').replace(/[.!¡,¿?]+/g,'').trim().replace(/\s+/g,' ');
+    const confirmed=p.get('Digits')==='1' || ['recibido','si recibido','aviso recibido','mensaje recibido','de acuerdo recibido'].includes(phrase);
     answered=true;
-    if(plan && ack) app.log.info({event:'aviso_confirmado'},'LAURA');
-    return reply.type('text/xml').send('<Response><Hangup/></Response>');
+    if (ack) return reply.type('text/xml').send('<Response><Hangup/></Response>');
+    responses++;
+    if (confirmed) {
+      ack=true;
+      app.log.info({event:'aviso_confirmado'},'LAURA');
+      return reply.type('text/xml').send('<Response><Say language="es-ES">Gracias, aviso confirmado.</Say><Hangup/></Response>');
+    }
+    app.log.info({event:'aviso_no_confirmado',intento:responses},'LAURA');
+    // Repite el aviso una vez si no hay confirmación. Nunca confirma un saludo ni un silencio.
+    if (responses===1) return reply.type('text/xml').send(messageAndConfirmation());
+    return reply.type('text/xml').send('<Response><Say language="es-ES">No he podido confirmar que hayas recibido el aviso.</Say><Hangup/></Response>');
   });
   if (plan && account && paired) {
     // El control manual queda cerrado. El temporizador se crea una vez por proceso al escuchar.
@@ -229,3 +246,4 @@ export function runPlan(plan,{now,log,recent,prepare,confirmed,send,
   });
   return ()=>{stopped=true;timers.forEach(clearTimeout)};
 }
+
